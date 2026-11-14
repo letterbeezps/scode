@@ -27,6 +27,7 @@ from stupid_code.admin.models import (
     update,
 )
 from stupid_code.admin.skills import read_skills
+from stupid_code.admin.threads import delete_thread
 from stupid_code.admin.workspaces import pick_workspace
 from stupid_code.graph.mcp import close_mcp_sessions
 
@@ -57,6 +58,9 @@ admin_routes = Starlette(routes=[
     Route("/memory", write_memory, methods=["PUT"]),
     # skill 清单：全局 + 项目级两个来源——给前端的斜杠菜单用
     Route("/skills", read_skills, methods=["GET"]),
+    # 删会话：转发平台的 DELETE /threads/{id}，但把 204 换成 200 + JSON，
+    # 让浏览器不再给这条请求打 `net::ERR_ABORTED`（见 admin/threads.py）
+    Route("/threads/{id}", delete_thread, methods=["DELETE"]),
 ])
 
 app = Starlette(

@@ -93,7 +93,13 @@ export async function listThreads(limit = 50): Promise<Thread[]> {
 
 export async function deleteThread(threadId: string): Promise<void> {
   if (isMockMode) return mockThreads.remove(threadId)
-  await request<void>(`/threads/${threadId}`, { method: 'DELETE' })
+  // 走 admin 转发端点，不直接调平台的 DELETE /threads/{id}。
+  //
+  // 平台返回 204 No Content，而 Chromium 收到「无 body 的状态码」时会把这次
+  // 请求的网络事务标成 aborted——DevTools 里挂一条红色 `net::ERR_ABORTED`。
+  // 删除其实成功了（会话确实被删掉），但那条红字看着像真错误。
+  // 转发端点把 204 包成 200 + JSON，红字就没了。详见 stupid_code/admin/threads.py。
+  await request<void>(`/admin/threads/${threadId}`, { method: 'DELETE' })
 }
 
 /**

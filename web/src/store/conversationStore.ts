@@ -850,19 +850,26 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       useTaskStore.getState().reset(id)
       useTodoStore.getState().clearTodos(id)
 
+      const wasActive = get().activeThreadId === id
       set((state) => {
         const messages = { ...state.messages }
         delete messages[id]
         const titles = { ...state.titles }
         delete titles[id]
         const threads = state.threads.filter((t) => t.thread_id !== id)
-        return {
-          threads,
-          messages,
-          titles,
-          activeThreadId: state.activeThreadId === id ? (threads[0]?.thread_id ?? null) : state.activeThreadId,
-        }
+        return { threads, messages, titles }
       })
+
+      // 删掉的正是当前会话时**不改 activeThreadId**，也不在这里 selectThread。
+      //
+      // 路由上的 threadId 是唯一真源（见 ChatPage.tsx）：URL 还没切走之前先把
+      // activeThreadId 换成别的会话，ChatPage 的 effect 会发现两边不一致，又去
+      // selectThread 那个已经删掉的会话 → 404 → 页面弹「会话不存在」。
+      //
+      // 保持 activeThreadId 不动，effect 的依赖没变、根本不会重跑；切到下一个
+      // 会话交给路由驱动——调用方 navigate 过去，effect 自然会选中它。
+      if (wasActive) return
+
       const next = get().activeThreadId
       if (next) await get().selectThread(next)
     } catch (err) {

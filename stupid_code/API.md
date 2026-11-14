@@ -15,7 +15,8 @@
 | `scode` | GET | [`/assistants/{id}/graph`](#get-assistantsassistant_idgraph) | 加载图结构 | ✅ |
 | 前端 | POST | [`/threads`](#post-threads) | 创建会话 | ✅ |
 | 前端 | POST | [`/threads/search`](#post-threadssearch) | 会话列表 | ✅ |
-| 前端 | DELETE | [`/threads/{id}`](#delete-threadsthread_id) | 删除会话 | ✅ |
+| 前端 | DELETE | [`/admin/threads/{id}`](#delete-adminthreadsthread_id) | 删除会话 | ✅ |
+| 管理端 | DELETE | [`/threads/{id}`](#delete-threadsthread_id) | 删除会话（被上面那个转发调用） | ✅ |
 | 前端 | PATCH | [`/threads/{id}`](#patch-threadsthread_id) | 改 metadata（存标题） | ✅ |
 | 前端 | GET | [`/threads/{id}/state`](#get-threadsthread_idstate) | 历史消息 | ✅ |
 | 前端 | POST | [`/threads/{id}/runs/stream`](#post-threadsthread_idrunsstream) | 流式运行 / 恢复挂起的运行 | ✅ |
@@ -202,9 +203,33 @@ Content-Type: application/json
 
 ### `DELETE /threads/{thread_id}`
 
-删除指定会话。
+删除指定会话。**平台的原生端点，前端不直接调它**——前端调下面的
+`DELETE /admin/threads/{thread_id}`，那个端点转发到这里。
 
 **响应 `204`** — 无 body。
+
+### `DELETE /admin/threads/{thread_id}`
+
+删除指定会话（本项目自定义路由，[admin/threads.py](admin/threads.py)）。
+转发到平台的 `DELETE /threads/{thread_id}`，但把结果包成 **200 + JSON**。
+
+**为什么要多这一层**：平台返回 `204 No Content`。204 按定义不带 body，而
+Chromium 收到「无 body 的状态码」时会把这次请求的网络事务标成 aborted，
+DevTools 里挂一条红色 `net::ERR_ABORTED`。删除其实成功了，但那条红字看着
+像真错误。（实测：把浏览器导航到一个只返回 204 的最小 HTTP 服务，同样报
+`net::ERR_ABORTED`；同一个服务返回 200 就正常——与本项目、代理、后端都无关。）
+
+**响应 `200`**
+
+```json
+{"deleted": true, "thread_id": "..."}
+```
+
+**响应 `404`** — 会话不存在。
+
+```json
+{"error": "会话不存在"}
+```
 
 ### `GET /threads/{thread_id}/state`
 
@@ -845,6 +870,8 @@ agent 能用的 skill 有**两个来源**（见 `stupid_code/graph/skills.py`）
 
 - 本文档仅列**已被代码调用**的端点，完整 LangGraph Platform API 见官方文档。
 - 端点参数与响应以 [web/src/api](../web/src/api) 和 [admin/models.py](admin/models.py) 中的实际调用为准。
+- 前端调的自定义路由（`/admin/*`、`/workspaces/pick`）实现在 [admin/](admin/) 下；
+  `DELETE /admin/threads/{id}` 是转发平台删会话的薄封装，理由见该端点章节。
 
 ---
 

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useUIStore } from '../../store/uiStore'
 import { useConversationStore } from '../../store/conversationStore'
 import { WorkspaceGroupItem } from './WorkspaceGroupItem'
@@ -29,6 +30,28 @@ export function Sidebar({ onNewChat, onSelect, onSelectSubagent }: Props) {
   const deleteThread = useConversationStore((s) => s.deleteThread)
   const subagentSessions = useConversationStore((s) => s.subagentSessions)
   const activeSubagentId = useUIStore((s) => s.activeSubagentId)
+  const navigate = useNavigate()
+
+  /**
+   * 删掉当前正在看的会话时，URL 要跟着切走。
+   *
+   * 路由上的 threadId 是唯一真源（见 ChatPage.tsx）。URL 停在已删会话上，
+   * ChatPage 的 effect 会去 selectThread 那个已经不存在的会话 → 404 →
+   * 页面弹「会话不存在或已被删除」。
+   *
+   * 一个会话都不剩时跳 '/'，交给 RootRedirect：它会跳到最近的一个，
+   * 没有就新建一个。
+   */
+  const handleDelete = useCallback(
+    async (id: string) => {
+      const wasActive = activeThreadId === id
+      await deleteThread(id)
+      if (!wasActive) return
+      const next = useConversationStore.getState().threads[0]?.thread_id
+      navigate(next ? `/chat/${next}` : '/')
+    },
+    [activeThreadId, deleteThread, navigate],
+  )
 
   /** 任务按工作空间收纳：一级是目录，二级是该目录下的任务，三级是子 agent 会话 */
   const groups = useMemo(() => groupThreadsByWorkspace(threads), [threads])
@@ -113,7 +136,7 @@ export function Sidebar({ onNewChat, onSelect, onSelectSubagent }: Props) {
                   onToggle={() => toggleWorkspaceGroup(group.key)}
                   onSelect={onSelect}
                   onSelectSubagent={onSelectSubagent}
-                  onDelete={(id) => void deleteThread(id)}
+                  onDelete={(id) => void handleDelete(id)}
                 />
               ))}
             </div>
