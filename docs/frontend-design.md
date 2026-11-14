@@ -544,6 +544,31 @@ mock 回复会把本次收到的 `workspace` / `permissions` / `model` 回显在
 `skills` 在**开头**单独说一句（"已把 xxx 的 SKILL.md 全文钉进上下文"）。
 侧边栏显示黄色提示条标明当前是 mock。**生产构建务必关闭。**
 
+### 6.6 会话列表从哪读
+
+侧边栏的历史会话列表**只有一个读入口**：`POST /threads/search`。
+
+```
+ChatPage.tsx:34-36   useEffect(() => void loadThreads())   ← 组件挂载时跑一次
+      ↓
+conversationStore    loadThreads()
+      ↓
+api/thread.ts:79-92  listThreads()
+      ↓
+POST /threads/search  {limit, sort_by: 'updated_at', sort_order: 'desc'}
+      ↓
+平台返回 thread 对象数组 → toThread() 摊平成前端的 Thread
+```
+
+- 平台没有 `GET /threads`（返回 405），列表只能走 search；`sort_by: 'updated_at'`
+  + `sort_order: 'desc'` 决定顺序，最近活跃的排最前
+- **标题不在顶层字段里**，是从 `metadata.title` 取的（平台的 Thread 结构根本没有
+  `title` 字段，见 `api/thread.ts` 的 `toThread()`）。`metadata` 里还带着这轮任务的
+  参数，「最近用过的项目」下拉就是从每条 thread 的 `metadata.workspace` 读出来的
+  （见 6.4）
+- 列表**不是浏览器缓存**：每次打开页面都重新向平台要一遍，渲染的是 store 里的这份
+- 平台侧的存储位置（thread 索引在哪个文件、标题物理上存在哪）见后端文档 §8.2
+
 ---
 
 ## 7. 核心功能设计
@@ -617,9 +642,24 @@ Deep Agents 的内置工具名固定，但自定义工具（终端、git 等）�
 
 - 新建任务：调 `createThread`，用 `adoptDraft()` 固化当前的工作空间/权限，再跳转
 - 切换任务：加载对应 `thread_id` 的历史消息（`/state` + `restoreMessages`）
-- 删除任务：删线程，并清掉该任务的 `taskStore` 设置与待办
+- **列表从哪来**：`ChatPage` 挂载时 `useEffect(() => void loadThreads())` 拉一次，
+  走 `POST /threads/search`，侧边栏渲染的就是 store 里的这份（详见 6.6）
+- 删除任务：删线程，并清掉该任务的 `taskStore` 设置与待办。走 `DELETE /admin/threads/{id}`
+  这个转发端点，**不直接调平台的 `DELETE /threads/{id}`**——平台返回 `204 No Content`，
+  而 Chromium 收到「无 body 的状态码」会给这条请求记一条红色 `net::ERR_ABORTED`
+  （删除其实成功了，只是浏览器把「没有 body 可交付」记成了「传输被中止」）。
+  转发端点把 204 包成 200 + JSON，红字才消失
 - 标题：平台的 Thread 结构没有 `title` 字段，**借 `metadata.title` 存一份**（`PATCH /threads/{id}`，合并语义），刷新页面后仍在；读不到时退回从首条用户消息截断推导，存在 `titles` 里
 - 标题的来源始终是**首条**用户消息：写入（`sendMessage`）和回读（`selectThread`）两条路径都把该会话的完整消息列表交给 `deriveTitle`。少传一条就会把最新消息当成首条——在还没写进 `metadata.title` 的会话里，发一条消息就把标题顶掉
+
+**删掉「当前正在看的」任务时，URL 必须跟着切走**（`Sidebar.handleDelete` → `navigate`）。
+路由上的 `threadId` 是唯一真源（见 9 节）：URL 停在已删任务上，`ChatPage` 的 effect
+会拿它去 `selectThread` 一个已经不存在的会话 → 404 → 页面弹「会话不存在或已被删除」。
+
+配套地，**store 的 `deleteThread` 删掉当前任务时不改 `activeThreadId`**——URL 还没切走
+之前先把它换成别的会话，effect 同样会看出两边不一致。只有 `threadId` / `activeThreadId`
+两个依赖都不变，effect 才不会重跑。一个任务都不剩时跳 `/`，交给 `RootRedirect`
+（它会跳最近的一个，没有就新建一个）。
 
 **`/chat` 下首发消息有个坑**：store 里 `sendMessage` 会兜底建线程，但那时 URL 还停在 `/chat`，
 消息会渲染到一个读不到 `threadId` 的页面上，等于凭空消失。所以 `ChatPage.handleSend`

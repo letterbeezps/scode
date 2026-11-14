@@ -181,13 +181,41 @@ stupid-code/
 │   │   ├── memory.py           # /admin/memory 两个端点（记忆读写）
 │   │   ├── models.py           # /admin/models 五个端点
 │   │   ├── skills.py           # GET /admin/skills（skill 清单）
+│   │   ├── threads.py          # DELETE /admin/threads/{id}（转发平台删除，把 204 转 200）
 │   │   └── workspaces.py       # POST /workspaces/pick（系统目录选择框）
 │   └── data/                   # SQLite 数据库目录（gitignore）
+│       └── langgraph.db        # checkpoint + store（见 §8.2）
+├── .langgraph_api/             # 运行时目录：落在【工作空间根】，不是代码目录（gitignore）
+│   ├── .langgraph_ops.pckl     #   会话清单 + run/assistant 记录（唯一有内容的）
+│   ├── .langgraph_checkpoint.N.pckl  #   空壳（checkpoint 已改走 SQLite）
+│   ├── store.pckl              #   空壳（store 已改走 SQLite）
+│   └── store.vectors.pckl      #   空壳
 ├── web/                       # 前端（独立 pnpm 项目，不参与 uv 依赖管理）
 ├── assets/                    # README 用的图片
 ├── examples/                  # 示例（MCP stdio 服务器）
 └── skills-lock.json           # langchain-skills 安装记录
 ```
+
+**会话存储分层（谁负责什么）**
+
+历史对话数据分三段，各由不同的包负责——这是读懂「点了会话却读不出来」的前提：
+
+| 层 | 包 | 管什么 | 落在哪 |
+|---|---|---|---|
+| 库层 | `langgraph` 1.2.16 | 机制：`aget_state` 重建状态、`pending_writes` 定义 checkpoint+writes 两段式、`AsyncSqliteSaver` 的存取 | 不直接碰文件 |
+| 运行时层 | `langgraph_runtime_inmem` | **会话清单**：有哪些 thread、metadata、run/assistant 记录 | `<工作空间>/.langgraph_api/*.pckl` |
+| 平台层 | `langgraph_api` 0.16.1 | HTTP 门面：`POST /threads/search`、`GET /threads/{id}/state`、`DELETE /threads/{id}` | — |
+| 消息存储 | 我们配的 checkpointer | 消息本体 | `stupid_code/data/langgraph.db` |
+
+我们在这件事上只写了一个文件：`graph/persistence.py`——把 checkpointer 和 store 从默认的
+pickle 换成 SQLite，路径由 `__file__` 算（与 CWD 解耦）。`deepagents` 完全不参与持久化。
+
+**关键推论：会话清单那一层没有配置项能替换。** 消息本体可以换存储实现（我们换成了
+SQLite），但「有哪些会话」只存在那个 pickle 里——删掉 `.langgraph_api/` 后平台认不出
+这些 thread（`GET /threads/{id}/state` 报 404），哪怕 checkpoint 完好。
+
+`.langgraph_api/` 里的文件名是平台写死的（`langgraph_runtime_inmem/database.py:99`、
+`store.py:83`、`checkpoint.py:69`），**路径跟着启动目录走**——换工作空间就换一份清单。
 
 ### 2.2 `langgraph.json` 里的硬编码路径（三个文件、四条 path）
 
@@ -2540,7 +2568,8 @@ minimax / deepseek 规格都不命中（最终提示词 == 作者提示词）；
 
 自定义：`/admin/models` 五个端点 + `POST /workspaces/pick`（弹系统目录选择框）
 + `/admin/memory` 两个端点（GET 读两份记忆 / PUT 写一份）
-+ `GET /admin/skills`（列 skill 清单）。
++ `GET /admin/skills`（列 skill 清单）
++ `DELETE /admin/threads/{id}`（转发平台删会话，把 204 换成 200 + JSON，见 §8.1）。
 
 完整清单与请求/响应示例见 [`stupid_code/API.md`](../../stupid_code/API.md)。
 
@@ -3019,23 +3048,107 @@ print("子 agent 会话键:", list(vals.get("scode_subagent_sessions") or {}))
 - 平台错误体字段是 `{"detail": "..."}`，我们 `/admin/*` 用的是 `{"error": "..."}`——前端两种都认
 - run 结束（尤其出错）时服务端直接关连接，浏览器记成 `net::ERR_ABORTED`——
   **这是正常收尾，不是前端 bug**
+- **删会话时的 `net::ERR_ABORTED` 是 204 造成的，不是传输中断**（2026-11-14 实测）：
+  平台的 `DELETE /threads/{id}` 返回 `204 No Content`，而 Chromium 收到「无 body 的
+  状态码」时会把这次请求的网络事务标成 aborted——DevTools 里显示
+  `status: 204 No Content` 但 `outcome: failed`。三条对照都指向浏览器本身：
+  ① 绕过 Vite 代理直连后端，一样；② 把浏览器导航到一个只返回 204 的最小 HTTP
+  服务，同样报 `net::ERR_ABORTED`；③ 同一个服务返回 200 就正常。
+  **删除其实成功了**（会话确实从库里没了，GET 报 404）。
+  前端为此加了 `DELETE /admin/threads/{id}` 转发端点，把 204 包成 200 + JSON，
+  红字才消失（见 `stupid_code/admin/threads.py`）
 - 平台 `error` 事件是 `{"error": "AnthropicAuthenticationError", "message": "..."}`，
   只显示 message 等于什么都没说，两个字段要合起来给用户看
 - `langgraph.json` 的 `http.app` 由 `langgraph_api.api.load_custom_app()` 解析，
   变量必须是 `Starlette` 或 `FastAPI` 实例
 - starlette 通过 langgraph_api 间接安装，无需在 pyproject 显式声明
 
-### 8.2 持久化与目录（2026-10-19 实测）
+### 8.2 持久化与目录（2026-10-19 ~ 11-14 实测）
 
 - **重启后 thread 会整体"消失"，除非保留 `.langgraph_api/`**：checkpoint 快照确实持久化在
   `stupid_code/data/langgraph.db`（`checkpoints` / `writes` 两张表），但 **thread 索引**
   存在工作空间的 `.langgraph_api/.langgraph_ops.pckl` 里。删掉该目录再重启，
   `POST /threads/search` 返回空数组、`GET /threads/{id}/state` 报 404
   `Thread or assistant not found.`——数据还躺在 SQLite 里，平台却认不出这些 thread 了。
-  保留该目录后，两者都恢复正常（`same-named .langgraph_checkpoint.*.pckl` 是空的，
+  保留该目录后，两者都恢复正常（同名 `.langgraph_checkpoint.*.pckl` 是空的，
   说明 checkpoint 确实只走 SQLite）
 - 附带结论：**thread 索引按工作空间分**（跟着 cwd 走），**checkpoint 按代码文件定位**
   （全局一份）。两者不在同一个工作空间时索引会与 checkpoint 失配
+- **`.langgraph_ops.pckl` 的实际结构**（2026-11-14 反序列化实测）：顶层是一个 dict，
+  5 个键 —— `runs` / `threads` / `assistants` / `assistant_versions` / `crons`。
+  其中 `threads` 是 **list**（不是 dict），每条一个 dict，10 个字段：
+  `thread_id` / `created_at` / `updated_at` / `state_updated_at` / `metadata` /
+  `status` / `config` / `values` / `error` / `interrupts`
+- **会话标题物理上存在 `metadata.title`**：平台的 Thread 结构里没有 `title` 字段，
+  标题是自己往 `metadata` 里存的一份。同一份 `metadata` 还带着这轮任务的全部参数
+  （`graph_id` / `assistant_id` / `workspace` / `permissions` / `skills` / `rubric`），
+  与「任务级参数按 thread 存」对得上
+- **`values` 字段是图状态的一份冗余快照**：实测 33 条里有 30 条的 `values` 非空，
+  里面是完整的图状态（`messages` 加上 `scode_permission_level` / `pinned_skills` /
+  `scode_subagent_sessions` 这些图自己的键）；剩下 3 条是建了但没跑过一轮的会话，
+  `values` 为 None。消息的**权威副本仍在 SQLite**（`checkpoints` / `writes`），
+  索引里这份只是跟着索引一起落盘的快照
+- **checkpoint 库是 SQLite，四张表**：`checkpoints` / `writes` / `store` /
+  `store_migrations`
+- 同目录下的 `.langgraph_checkpoint.1~3.pckl` / `store.pckl` / `store.vectors.pckl`
+  **全是 6 字节的空文件**——checkpoint 与 store 都已由 SQLite 接管，这些是平台留下的空壳
+- **`.langgraph_api/` 只出现在工作空间根目录**：本仓库里就是仓库根（默认工作空间
+  就是仓库根），`.gitignore` 已忽略它。换个工作空间 = 换一份索引和一份历史会话，
+  原目录的会话不会跟过去
+- **索引落盘与运行时状态之间有短暂窗口**：`.langgraph_ops.pckl` 是刷盘后的快照，
+  `POST /threads/search` 返回的是运行时状态。实测见过 pickle 33 条 / API 返回 34 条，
+  过一会儿自动对齐（最终两边都是 33）。这不是数据不一致，不用修
+- **删会话会连带删掉 checkpoint**（2026-11-14 实测）：平台的 `Threads.delete`
+  （`langgraph_api/grpc/ops/threads.py:648-650`）在用自定义 checkpointer 时会补一句
+  `checkpointer.adelete_thread()`，把 SQLite 里该 thread 的 checkpoint 一起清掉。
+  实测：界面上连删 5 个会话，`POST /threads/search` 从 33 → 28，SQLite 里的 thread 数
+  从 102 → 98，**没有产生新的孤儿**
+
+**状态读取链路（点开历史会话时消息从哪来）**
+
+```
+前端点会话 → store.selectThread(id)
+  → GET /threads/{id}/state
+  → langgraph_api/api/threads.py:223        get_thread_state
+  → langgraph_api/grpc/ops/threads.py:1012  Threads.State.get
+        ├── Threads.get(conn, tid)         → 索引：会话在不在 + metadata + config + graph_id
+        └── checkpointer.aget_iter(config) → SQLite：checkpoint
+  → graph.aget_state(config)  → 最新 checkpoint + 未合入的 writes 拼回完整 state
+  → 前端 restoreMessages()   → 摊平成可渲染结构
+```
+
+- **分工**：索引只回答「这个会话存在吗」，消息本体一律走 checkpointer（= 我们的 SQLite）。
+  索引里的 `values.messages` 是**冗余副本**，不参与这条读取路径
+- **checkpoint + writes 是两段式**（`langgraph/checkpoint/base/__init__.py:147`
+  的 `pending_writes`）：`checkpoints` 表存「已提交的状态快照」，`writes` 表存快照之后
+  每个节点新写入的 channel 值，`aget_state` 把两者拼起来。实测全库 1321 个 checkpoint
+  里只有 140 个的 `channel_values` 带 `messages`——**不是消息没存，是大部分消息还挂在
+  writes 上**。某会话 63 个 checkpoint 全都没有 messages，writes 里有 18 条消息写入，
+  API 照样返回这 18 条
+- **实测对账**：拿某会话比对 API 返回与 SQLite `writes` 里的消息 id，**18 条逐条对齐、
+  顺序一致**
+- **子 agent 的对话另存一格**：`checkpoints` 有 `checkpoint_ns` 列，主图是 `''`，
+  子 agent 是 `tools:<uuid>`（实测 76 个 checkpoint 落在 `tools:` 命名空间）
+
+**孤儿 checkpoint（索引没了、checkpoint 还在）**
+
+- **现象**：实测 SQLite 里有 98 个 thread 的 checkpoint，索引里只有 28 个——
+  **76 个 thread 的内容完好、平台却 404 认不出**（`GET /threads/{id}/state` 报
+  `Thread or assistant not found.`）。界面上看不到、也读不出来，但**占着磁盘**
+- **成因**：后端启动时若 ops pickle 加载失败，平台**直接删掉重建**——
+  `langgraph_runtime_inmem/database.py:167-184` 里 `GLOBAL_STORE.load()` 抛异常就
+  `os.remove(OPS_FILENAME)`。触发条件是「代码变了导致 pickle 里的类引用对不上」：
+  重命名/移动类、改类结构、升级框架。重建后索引里只剩**之后新建或再访问**的 thread，
+  之前的全部变成孤儿
+- **实测到的形态**：孤儿按最后活动时间成簇分布（2026-10-19 5 个、10-22 38 个、
+  10-24 1 个、10-26 11 个、11-01 21 个），每簇边界对应一次「索引被重建」；
+  在册会话与孤儿在时间上交错。本仓库 2026-10-22 的子包重构
+  （`group stupid_code modules into subpackages`）就是一次实例
+- **清理不了**：孤儿不在索引里 → 删会话的级联清理够不着它们，平台也不提供
+  「按 checkpoint 清理」的端点。要清只能自己动 SQLite（`delete from checkpoints where
+  thread_id = ...` 之类），**别手写 SQL 删在册会话的数据**
+- **判断口径**：出现「会话在库里但界面上没有 / 点了报 404」，先查它是否在索引里；
+  不在索引 → 就是孤儿，属于索引被重建的历史遗留，不是数据损坏
 
 ## 9. 常见问题
 
