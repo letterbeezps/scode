@@ -61,11 +61,15 @@ function basenameOf(path: string): string {
 /**
  * 把任务按工作空间分组。
  *
+ * threads 传 null 表示"列表还没到齐"，这时没有可分组的东西，返回空数组。
+ *
  * 组按「组内最新的 updated_at」降序排——刚用过的目录排在最上面；组内同样按
  * updated_at 降序。列表接口本来就是这个顺序，这里再排一次是为了本地新建的
  * 任务插在前面时也保持一致。
  */
-export function groupThreadsByWorkspace(threads: Thread[]): WorkspaceGroup[] {
+export function groupThreadsByWorkspace(threads: Thread[] | null): WorkspaceGroup[] {
+  if (!threads) return []
+
   const buckets = new Map<string, Thread[]>()
   for (const thread of threads) {
     const key = workspaceKeyOf(thread)

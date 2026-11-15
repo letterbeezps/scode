@@ -47,7 +47,7 @@ export function Sidebar({ onNewChat, onSelect, onSelectSubagent }: Props) {
       const wasActive = activeThreadId === id
       await deleteThread(id)
       if (!wasActive) return
-      const next = useConversationStore.getState().threads[0]?.thread_id
+      const next = useConversationStore.getState().threads?.[0]?.thread_id
       navigate(next ? `/chat/${next}` : '/')
     },
     [activeThreadId, deleteThread, navigate],
@@ -78,7 +78,7 @@ export function Sidebar({ onNewChat, onSelect, onSelectSubagent }: Props) {
   const expandedFor = useRef<string | null>(null)
   useEffect(() => {
     if (!activeThreadId || expandedFor.current === activeThreadId) return
-    const thread = threads.find((item) => item.thread_id === activeThreadId)
+    const thread = threads?.find((item) => item.thread_id === activeThreadId)
     // threads 还没加载好就先不动——threads 变化会让这个 effect 再跑一遍
     if (!thread) return
     expandedFor.current = activeThreadId

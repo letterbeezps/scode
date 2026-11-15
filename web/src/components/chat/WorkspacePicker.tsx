@@ -55,7 +55,7 @@ export function WorkspacePicker({ threadId, disabled }: Props) {
   const recent = useMemo(() => {
     const seen = new Set<string>()
     const out: string[] = []
-    for (const thread of threads) {
+    for (const thread of threads ?? []) {
       const value = thread.metadata?.workspace
       if (typeof value !== 'string' || !value || seen.has(value)) continue
       seen.add(value)

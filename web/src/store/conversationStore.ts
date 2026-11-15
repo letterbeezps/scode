@@ -103,7 +103,17 @@ export interface PendingApproval {
 }
 
 export interface ConversationState {
-  threads: Thread[]
+  /**
+   * 线程列表。
+   *
+   * null = 还没加载完（还不知道有没有历史会话）；[] = 加载完了，确实一条都没有。
+   *
+   * 这两种情况在数据结构上必须能分开：一旦都用 [] 表示，调用方就只能靠猜
+   * （loading / length）来区分，一猜错就有 race——RootRedirect 会在列表回来之前
+   * 误判成"没有历史会话"，新建一个空会话。null 把"未知"和"已知为空"分开，
+   * 判断依据写在类型里，不靠某个人的记忆。
+   */
+  threads: Thread[] | null
   activeThreadId: string | null
   /** thread_id -> 消息列表 */
   messages: Record<string, Message[]>
@@ -241,7 +251,7 @@ function presentInterrupt(threadId: string, requests: ApprovalRequest[], message
   pending.parts = [{ kind: 'approval', id, requests, status: 'pending' }]
 
   useConversationStore.setState((prev) => {
-    const thread = prev.threads.find((item) => item.thread_id === threadId)
+    const thread = prev.threads?.find((item) => item.thread_id === threadId)
     const next = {
       messages: { ...prev.messages, [threadId]: cleaned },
       titles: { ...prev.titles, [threadId]: deriveTitle(thread, cleaned) },
@@ -300,7 +310,7 @@ async function refreshThread(threadId: string): Promise<void> {
     if (state.isGenerating || state.pendingThreadId) return
 
     useConversationStore.setState((prev) => {
-      const thread = prev.threads.find((item) => item.thread_id === threadId)
+      const thread = prev.threads?.find((item) => item.thread_id === threadId)
       const next = {
         messages: { ...prev.messages, [threadId]: messages },
         titles: { ...prev.titles, [threadId]: deriveTitle(thread, messages) },
@@ -374,7 +384,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
         const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages)
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
         useConversationStore.setState((prev) => {
-          const thread = prev.threads.find((item) => item.thread_id === threadId)
+          const thread = prev.threads?.find((item) => item.thread_id === threadId)
           return {
             messages: { ...prev.messages, [threadId]: messages },
             titles: { ...prev.titles, [threadId]: deriveTitle(thread, messages) },
@@ -402,7 +412,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
           if (!stillActive) {
             const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages)
             useConversationStore.setState((prev) => {
-              const thread = prev.threads.find((item) => item.thread_id === threadId)
+              const thread = prev.threads?.find((item) => item.thread_id === threadId)
               return {
                 messages: { ...prev.messages, [threadId]: messages },
                 titles: { ...prev.titles, [threadId]: deriveTitle(thread, messages) },
@@ -695,7 +705,7 @@ function loadErrorMessage(err: unknown): string {
 }
 
 export const useConversationStore = create<ConversationState>((set, get) => ({
-  threads: [],
+  threads: null,
   activeThreadId: null,
   messages: {},
   subagentSessions: {},
@@ -725,6 +735,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         // 列表晚返回会顺手抹掉 selectThread 刚设的错误（会话已删除之类），错误条就再也不出现
       }))
     } catch (err) {
+      // 失败时 threads 保持 null（"还不知道"），不能变成 []：
+      // [] 的意思是"确认没有历史会话"，而失败的列表不等于空列表。
+      // 调用方看到 null 就不会拿"没有历史"当结论去新建会话。
       set({ error: errorMessage(err) })
     } finally {
       set({ loading: false })
@@ -740,7 +753,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       useTaskStore.getState().adoptDraft(thread.thread_id)
 
       set((state) => ({
-        threads: [thread, ...state.threads],
+        threads: [thread, ...(state.threads ?? [])],
         activeThreadId: thread.thread_id,
         messages: { ...state.messages, [thread.thread_id]: [] },
         titles: { ...state.titles, [thread.thread_id]: deriveTitle(thread, []) },
@@ -771,7 +784,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
     // 刷新后 taskStore 是空的；先试一次。loadThreads 可能比这个请求慢，
     // 所以下面拿到快照之后还会再试（两次都是幂等的，已有设置不会被覆盖）。
-    const known = get().threads.find((t) => t.thread_id === id)
+    const known = get().threads?.find((t) => t.thread_id === id)
     if (known) hydrateTaskSettings(known)
 
     try {
@@ -780,7 +793,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       // 读盘期间用户已经切走：别把旧线程的结果塞进当前 UI
       if (get().activeThreadId !== id) return
 
-      const thread = get().threads.find((t) => t.thread_id === id)
+      const thread = get().threads?.find((t) => t.thread_id === id)
       if (thread) hydrateTaskSettings(thread)
 
       const active = snapshot.next.length > 0 || snapshot.interrupts.length > 0
@@ -790,7 +803,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       restoreSubagentSessions(id, snapshot.subagentSessions)
 
       set((state) => {
-        const thread = state.threads.find((t) => t.thread_id === id)
+        const thread = state.threads?.find((t) => t.thread_id === id)
         return {
           messages: { ...state.messages, [id]: messages },
           titles: { ...state.titles, [id]: deriveTitle(thread, messages) },
@@ -856,7 +869,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         delete messages[id]
         const titles = { ...state.titles }
         delete titles[id]
-        const threads = state.threads.filter((t) => t.thread_id !== id)
+        const threads = state.threads?.filter((t) => t.thread_id !== id) ?? null
         return { threads, messages, titles }
       })
 
@@ -916,7 +929,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         // 已有的消息，不能只传 [userMessage]——否则新消息会被当成首条，在还没写进
         // metadata.title 的旧会话里发一条消息就把标题顶掉了。
         [threadId!]: deriveTitle(
-          prev.threads.find((t) => t.thread_id === threadId),
+          prev.threads?.find((t) => t.thread_id === threadId),
           [...(prev.messages[threadId!] ?? []), userMessage],
         ),
       },
@@ -964,11 +977,12 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       .updateThreadMetadata(threadId!, metadata)
       .then((updated) => {
         set((prev) => ({
-          threads: prev.threads.map((thread) =>
-            thread.thread_id === updated.thread_id
-              ? { ...thread, metadata: updated.metadata }
-              : thread,
-          ),
+          threads:
+            prev.threads?.map((thread) =>
+              thread.thread_id === updated.thread_id
+                ? { ...thread, metadata: updated.metadata }
+                : thread,
+            ) ?? null,
         }))
       })
       .catch(() => {})

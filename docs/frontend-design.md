@@ -231,7 +231,7 @@ App  (BrowserRouter)
 
 ```typescript
 interface ConversationState {
-  threads: Thread[]
+  threads: Thread[] | null              // null = 列表还没到齐；[] = 确实没有历史会话
   activeThreadId: string | null
   messages: Record<string, Message[]>        // thread_id -> messages
   titles: Record<string, string>             // 后端存 metadata.title，读不到时从前端 titles 回退
@@ -256,6 +256,12 @@ interface ConversationState {
   decideApproval: (decisions: ApprovalDecision[]) => void
 }
 ```
+
+`threads` 的 `null` 和 `[]` 是两件事：**null = 列表还没到齐**（还不知道有没有历史会话），
+**[] = 加载完了，确实一条都没有**。初始值是 `null`；`loadThreads` 失败时也保持 `null`
+——失败的列表不等于空列表。两者一旦都用 `[]` 表示，调用方就只能靠猜（`loading` 或
+`length`）来区分，一猜错就有 race。`null` 把「未知」和「已知为空」分开，判断依据写在
+类型里，不靠某个人的记忆。
 
 `pendingThreadId` 让待发消息按任务隔离：只有一个全局 `pendingMessage` 时，在 A 任务生成中切到 B，
 流式内容会串到 B 的界面上。
@@ -567,6 +573,9 @@ POST /threads/search  {limit, sort_by: 'updated_at', sort_order: 'desc'}
   参数，「最近用过的项目」下拉就是从每条 thread 的 `metadata.workspace` 读出来的
   （见 6.4）
 - 列表**不是浏览器缓存**：每次打开页面都重新向平台要一遍，渲染的是 store 里的这份
+- store 里这份列表**加载完之前是 `null`**（"还没到齐"），不是 `[]`。侧边栏把 `null`
+  当成"没有可分组的东西"渲染；`RootRedirect` 用 `null` 当闸门，列表没到齐就不决定
+  去向（详见 7.4）
 - 平台侧的存储位置（thread 索引在哪个文件、标题物理上存在哪）见后端文档 §8.2
 
 ---
@@ -660,6 +669,16 @@ Deep Agents 的内置工具名固定，但自定义工具（终端、git 等）�
 之前先把它换成别的会话，effect 同样会看出两边不一致。只有 `threadId` / `activeThreadId`
 两个依赖都不变，effect 才不会重跑。一个任务都不剩时跳 `/`，交给 `RootRedirect`
 （它会跳最近的一个，没有就新建一个）。
+
+**`RootRedirect` 的闸门用 `threads === null`，不用 `loading`。** `loading` 变 true 的时刻
+和列表真正到手的时刻不对等（`loading` 是同步置位的，列表是异步回来的），拿它当"数据
+到齐了"的判据会早判一步——早判就会在列表回来之前误判成"没有历史会话"，新建一个空
+会话把真正的历史晾在一边。`threads === null` 是数据自带的信号，不需要额外加字段、
+也不需要谁记得"有个门闩"。
+
+`loadThreads` 失败时 `threads` 保持 `null`，所以加载失败只会显示错误、**不会凭空新建
+会话**（失败的列表不等于空列表）。`RootRedirect` 展示错误前先 `clearError()`，保证
+显示的是这一次加载的错误，不是别的页面留下的。
 
 **`/chat` 下首发消息有个坑**：store 里 `sendMessage` 会兜底建线程，但那时 URL 还停在 `/chat`，
 消息会渲染到一个读不到 `threadId` 的页面上，等于凭空消失。所以 `ChatPage.handleSend`

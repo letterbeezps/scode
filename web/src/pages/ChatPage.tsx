@@ -124,7 +124,7 @@ export function ChatPage() {
           />
         )}
 
-        {loading && threads.length > 0 && (
+        {loading && threads !== null && threads.length > 0 && (
           <div className="flex items-center justify-center gap-2 border-t border-line py-2 text-xs text-fg-muted">
             <Loader2 className="size-3 animate-spin-slow" />
             加载中…
