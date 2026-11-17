@@ -367,6 +367,7 @@ type MessagePart =
   | { kind: 'thinking'; text: string }   // 模型的思考（reasoning）
   | { kind: 'tool'; call: ToolCall }
   | { kind: 'approval'; id: string; requests: ApprovalRequest[]; status: 'pending' | 'approved' | 'rejected' | 'edited' }
+  | { kind: 'ask_user'; id: string; request: AskUserRequest; status: 'pending' | 'answered' }
 
 interface Message {
   id: string
@@ -504,6 +505,7 @@ type NormalizedEvent =
   | { type: 'tool_result'; id: string; result: ToolResult; error?: string }
   | { type: 'todos'; todos: Todo[] }
   | { type: 'interrupt'; requests: ApprovalRequest[] }   // 图挂起等人工确认（__interrupt__）
+  | { type: 'ask_user'; request: AskUserRequest }        // 图挂起等用户回答问题（__interrupt__，type=ask_user）
   | { type: 'error'; message: string }
   | { type: 'end' }
 ```
@@ -1057,6 +1059,7 @@ Shiki 的语言包，属于按需加载，不在首屏关键路径上。
 | 工作空间选择器（系统原生目录框） | ✅ |
 | 权限三级下拉 + 参数传递 | ✅（后端拦截点已落地） |
 | 人工确认卡片（批准 / 拒绝 / 改后执行 + 拒绝理由） | ✅ |
+| 提问卡片（文本 / 单选 / 多选 + 必答校验 + 跳过） | ✅ |
 | 记忆面板（用户级 + 项目级） | ✅ |
 | skill 勾选（斜杠菜单 + chip + 随请求下发） | ✅ |
 | 模型管理界面（直连 `/admin/models`） | ✅ |

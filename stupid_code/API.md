@@ -362,6 +362,7 @@ Accept: text/event-stream
 | `updates` | `{节点名: {"messages": [...]}}` | 增量状态，前端从中提取 token / tool_call / tool_result |
 | `updates` | `{节点名: {"scode_subagent_sessions": {...}}}` | 子 agent 的会话过程（键是父图那条 `task` 工具调用的 id），见 `docs/backend/backend.md` §3.19 |
 | `updates` | `{"__interrupt__": [{"value": {"action_requests": [...], "review_configs": [...]}}]}` | 图挂起等人工确认 |
+| `updates` | `{"__interrupt__": [{"value": {"type": "ask_user", "questions": [...]}}]}` | 图挂起等用户回答问题（后端 `ask_user` 中间件），见 `docs/backend/backend.md` §3.21 |
 | `messages/partial` | `[{"content": [{"type":"text","text":"..."}, {"type":"thinking","thinking":"..."}], ...}]` | 模型层的实时流。⚠️ content 是**累计快照**不是增量，消费方要自己算差 |
 | `messages/metadata` | `{...}` | 模型调用的元信息，前端不用 |
 | `messages/complete` | `[{...}]` | 回合结束时的完整消息，前端不用（`updates` 里已有） |
@@ -423,6 +424,45 @@ Accept: text/event-stream
   带空了就退回默认模型，跟批准前用的不是同一个模型
 - `context.skills`：同理原样带回——skill 是任务级参数，换一组就等于换了个任务
 - 不带 `input`：平台把 `command` 转成 LangGraph 的 `Command(resume=...)` 当作本次运行的输入
+
+#### 恢复一次「问用户」的挂起
+
+上面那套 `decisions` 是**审批**的恢复载荷。问用户是另一套，形状不同：
+
+```http
+POST /threads/{thread_id}/runs/stream
+Content-Type: application/json
+Accept: text/event-stream
+
+{
+  "assistant_id": "code_agent",
+  "command": {
+    "resume": {
+      "type": "ask_user",
+      "answers": {
+        "q1": "保留旧接口",
+        "q2": ["方案 A", "方案 B"]
+      }
+    }
+  },
+  "stream_mode": ["updates", "messages"],
+  "on_disconnect": "continue",
+  "context": { "...": "跟发起那轮一样" }
+}
+```
+
+- `answers` 的 key 是**题目 id**（后端生成，形如 `q1`、`q2`），不是数组下标。
+  id 由后端按提问顺序生成，**原样回传**——对不上就当这题没答
+- 文本题的答案是字符串，选择题（`kind` 为 `single` / `multiple`）是字符串数组
+- `type` 写 `ask_user`：**只是自文档用的标记，后端不读它**。后端解析答案只看
+  `answers` 这个键（没有它就把整个 dict 当答案表）。前端分审批/提问靠的是本地
+  挂起状态，不是这个字段——把它换成别的值也能正常解析。真正区分两种中断的是
+  **挂起载荷**里的 `value.type`（前端读它）
+- 形状发错**不会报错**：后端把没匹配的题当成「用户没回答」，在工具结果里
+  如实告诉模型
+- `context` 里那四个参数同样建议原样带回，理由跟审批一样
+
+两种挂起**不会同时出现**：后端的挂起点是串行的，一次只挂一种。
 
 ### `POST /threads/{thread_id}/runs/{run_id}/cancel`
 

@@ -46,7 +46,7 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 
 | 路径 | 内容 |
 |---|---|
-| `stupid_code/graph/` | `agent.py` 建图 · `backend.py` 磁盘+shell · `subagent_policy.py` 子 agent 策略 · `subagent_trace.py` 子 agent 会话 transcript · `run_context.py` 任务参数 schema · `workspace.py` 工作空间 · `memory.py`+`paths.py` 长期记忆/路径常量 · `skills.py` skill · `model_switch.py` 切模型 · `compaction.py` 压缩 · `mcp.py` MCP · `permissions.py` 人工确认 · `repeated_calls.py` 重复失败拦截 · `persistence.py` SQLite |
+| `stupid_code/graph/` | `agent.py` 建图 · `backend.py` 磁盘+shell · `subagent_policy.py` 子 agent 策略 · `subagent_trace.py` 子 agent 会话 transcript · `run_context.py` 任务参数 schema · `workspace.py` 工作空间 · `memory.py`+`paths.py` 长期记忆/路径常量 · `skills.py` skill · `model_switch.py` 切模型 · `compaction.py` 压缩 · `mcp.py` MCP · `permissions.py` 人工确认 · `ask_user.py` 问用户 · `repeated_calls.py` 重复失败拦截 · `persistence.py` SQLite |
 | `stupid_code/config/` | 读 `conf/` 下三个配置：`model.py` / `subagent.py` / `mcp.py`；`prompts.py` 是系统提示词 |
 | `stupid_code/admin/` | `/admin` 下的接口：`models.py` / `memory.py` / `skills.py`（共用 `common.py` 的工作空间解析）；`workspaces.py` 是 `POST /workspaces/pick` |
 | `web/src/` | `api/` 通信层（`mock/` 在真实 API 函数内部按 `isMockMode` 分支，**同名同用途的主要接口签名**）· `store/` Zustand · `components/` `pages/` `lib/` |
@@ -56,7 +56,7 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 
 ## 硬约束
 
-动手前至少扫一遍这 22 条。每条末尾的 **→** 指向后端文档的对应小节（个别指向 README），细则在那里。
+动手前至少扫一遍这 23 条。每条末尾的 **→** 指向后端文档的对应小节（个别指向 README），细则在那里。
 
 1. **clone 后先装参考资料**：`.agents/` 和 `.claude/` 是 gitignore 的，跑
    `npx skills add langchain-ai/langchain-skills --skill '*' --yes`，否则编码 Agent 看不到它们。
@@ -161,6 +161,18 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
     在 `wrap_tool_call` 里从 task 返回的 `Command.update` 捞出来，**用父图那条工具调用的 id 重新编组**；
     ③ 通道名 `scode_subagent_sessions`，**别用 `PrivateStateAttr`**（会被 `OmitFromSchema` 排除，
     前端读不到）。另外：**保留框架原生 task 工具**，别注册同名工具（会报 `Unknown tools`）。*→ §3.19*
+
+23. **问用户（`ask_user`）在 `after_model` 里挂起，别放进工具里**。`graph/ask_user.py` 的
+    `AskUserMiddleware` 挂在 `after_model`：模型这一轮的工具调用**一个都还没执行**，恢复时
+    只有那个节点重跑。放进工具体里的话，同一轮里跟 `ask_user` 并排的其它工具**已经跑掉了**，
+    恢复时工具节点整体重跑——**它们会被执行第二遍**（`execute` 会真的在本机再跑一遍命令）。
+    另外三条：① **别摘掉 AIMessage 里的 `ask_user` 调用**——框架的路由会跳过「已经有结果」
+    的调用，而留着它才会跳回模型节点、**模型带着答案继续干活**；摘掉会让循环当场结束，
+    答案躺在工具结果里没人看。② 工具注册成**中间件的工具**（不是 `create_deep_agent(tools=)`），
+    isolated 子 agent 就不会继承到它——问用户是主 agent 的活；**`mode="fork"` 的子 agent
+    会继承父级全部 middleware，是例外**，启用前得先解决子图挂起的回传路径。
+    ③ **一轮里多个 `ask_user` 调用时，题目 id 必须在合并后跨调用重排**——各自归一时都从
+    `q1` 开始，直接接起来会撞 id，前端按 id 存答案就有一道题的答案被覆盖掉。*→ §3.21*
 
 ---
 
