@@ -14,6 +14,8 @@ import { SKILLS_KEY } from '../lib/skills'
 import type {
   ApprovalDecision,
   ApprovalRequest,
+  AskUserAnswers,
+  AskUserRequest,
   RunOptions,
   SubagentSession,
   Todo,
@@ -44,6 +46,8 @@ export interface RunHandlers {
   onRunId?: (runId: string) => void
   /** 图挂起等人工确认（后端命中 HITL） */
   onInterrupt?: (requests: ApprovalRequest[]) => void
+  /** 图挂起等用户回答问题（后端 ask_user 中间件） */
+  onAskUser?: (request: AskUserRequest) => void
   /**
    * SSE 网络层断开（不是后端发来的 error 事件）。
    *
@@ -182,6 +186,53 @@ export function resumeRun(
   return runStream(threadId, body, handlers)
 }
 
+/**
+ * 恢复一次挂起的运行：把用户的回答送回去，让图从提问那个点继续跑。
+ *
+ * 跟 `resumeRun`（审批用）是**两套载荷**，不能混：
+ *
+ * - 审批：`{"decisions": [{"type": "approve"}]}`——数量必须和挂起时的
+ *   `action_requests` 一样多，对不上框架直接抛错。
+ * - 提问：`{"type": "ask_user", "answers": {"q1": "..."}}`——答案表的 key
+ *   是后端给的题目 id。
+ *
+ * 后端认形状：发错形状不会报错，而是当成「用户没回答」——
+ * `answers` 那一层找不到就退回「整个 dict 就是答案表」，再找不到就当没答。
+ *
+ * **任务参数照样要原样带回去**：工作空间、档位、模型、skill 都一样。
+ */
+export function resumeAskUser(
+  threadId: string,
+  answers: AskUserAnswers,
+  options: RunOptions,
+  handlers: RunHandlers,
+): () => void {
+  if (isMockMode) {
+    handlers.onEnd()
+    return () => {}
+  }
+
+  const body = JSON.stringify({
+    assistant_id: ASSISTANT_ID,
+    command: {
+      resume: {
+        type: 'ask_user',
+        answers,
+      },
+    },
+    stream_mode: [...STREAM_MODES],
+    on_disconnect: 'continue',
+    context: {
+      [WORKSPACE_KEY]: options.workspace,
+      [PERMISSIONS_KEY]: options.permissions,
+      [MODEL_KEY]: options.model,
+      [SKILLS_KEY]: options.skills,
+    },
+  })
+
+  return runStream(threadId, body, handlers)
+}
+
 /** 跑一次流式请求并把事件分发给 handlers，返回取消函数。 */
 function consumeRunStream(
   threadId: string,
@@ -271,6 +322,9 @@ function consumeRunStream(
               break
             case 'interrupt':
               handlers.onInterrupt?.(event.requests)
+              break
+            case 'ask_user':
+              handlers.onAskUser?.(event.request)
               break
             case 'error':
               handlers.onError(event.message)

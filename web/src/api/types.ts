@@ -92,6 +92,54 @@ export interface ApprovalRequest {
 /** 框架的四种决定类型。 */
 export type ApprovalDecisionType = 'approve' | 'edit' | 'reject' | 'respond'
 
+/* ------------------------------------------------------------------ 问用户 */
+
+/**
+ * 问题的回答方式。
+ *
+ * - `text`：自由文本
+ * - `single`：单选（前端渲染成一组单选按钮）
+ * - `multiple`：多选
+ */
+export type AskUserQuestionKind = 'text' | 'single' | 'multiple'
+
+/**
+ * agent 要问用户的一个问题。
+ *
+ * 后端 `stupid_code/graph/ask_user.py` 在模型调用 `ask_user` 工具时挂起图，
+ * 把问题通过 LangGraph 的 `__interrupt__` 事件发过来。用户回答后前端用
+ * `command.resume` 把答案送回去。
+ */
+export interface AskUserQuestion {
+  /**
+   * 题目 id（后端生成，形如 `q1`、`q2`）。
+   *
+   * **不是模型给的**——模型没有稳定的标识可用。回传答案时用它做 key，
+   * 所以前端不能自己重新编号。
+   */
+  id: string
+  /** 问题正文 */
+  question: string
+  kind: AskUserQuestionKind
+  /** 候选项。`text` 题型为空数组 */
+  options: string[]
+  /** 用户是否必须回答。必答题没答完时提交按钮不可用 */
+  required: boolean
+}
+
+/** 一次提问（一个 `ask_user` 调用带来的全部问题）。 */
+export interface AskUserRequest {
+  questions: AskUserQuestion[]
+}
+
+/**
+ * 答案表：题目 id → 答案。
+ *
+ * 文本题是字符串，选择题是字符串数组。题目 id 对不上（老卡片、后端重算了
+ * id）时后端会当成「用户没回答」，所以前端必须原样回传后端给的 id。
+ */
+export type AskUserAnswers = Record<string, string | string[]>
+
 /**
  * 人工确认的决定。
  *
@@ -136,6 +184,13 @@ export type MessagePart =
    * 所以卡片存的是一组，不是一条。
    */
   | { kind: 'approval'; id: string; requests: ApprovalRequest[]; status: 'pending' | 'approved' | 'rejected' | 'edited' }
+  /**
+   * 一次待用户回答的提问。
+   *
+   * 和 approval 是两回事：approval 是「这次工具调用要不要放行」，
+   * ask_user 是「这里需要你拍板，回答了我才能继续」。
+   */
+  | { kind: 'ask_user'; id: string; request: AskUserRequest; status: 'pending' | 'answered' }
 
 export interface Message {
   id: string

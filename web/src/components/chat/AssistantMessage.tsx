@@ -9,6 +9,7 @@ import type { Message } from '../../api/types'
 import { MarkdownContent } from './markdown/MarkdownContent'
 import { ToolCallCard } from './tools/ToolCallCard'
 import { ApprovalCard } from './ApprovalCard'
+import { AskUserCard } from './AskUserCard'
 import { ThinkingBlock } from './ThinkingBlock'
 import { CodeBlock } from './markdown/CodeBlock'
 
@@ -49,6 +50,16 @@ export function AssistantMessage({ message, streaming }: Props) {
                 key={`approval-${part.id}`}
                 id={part.id}
                 requests={part.requests}
+                status={part.status}
+              />
+            )
+          }
+          if (part.kind === 'ask_user') {
+            return (
+              <AskUserCard
+                key={`askuser-${part.id}`}
+                id={part.id}
+                request={part.request}
                 status={part.status}
               />
             )

@@ -27,6 +27,8 @@ import type { SseEvent } from './sse'
 import type {
   ApprovalDecisionType,
   ApprovalRequest,
+  AskUserQuestion,
+  AskUserRequest,
   SubagentMessage,
   SubagentSession,
   Todo,
@@ -44,6 +46,8 @@ export type NormalizedEvent =
   | { type: 'todos'; todos: Todo[] }
   /** 图挂起等人工确认（LangGraph 的 __interrupt__） */
   | { type: 'interrupt'; requests: ApprovalRequest[] }
+  /** 图挂起等用户回答问题（后端 ask_user 中间件） */
+  | { type: 'ask_user'; request: AskUserRequest }
   /** 子 agent 的会话过程（一次委派 = 一份） */
   | { type: 'subagent_session'; session: SubagentSession }
   | { type: 'error'; message: string }
@@ -186,9 +190,64 @@ export function parseInterrupts(payload: Record<string, unknown>): ApprovalReque
   return requests.length > 0 ? requests : null
 }
 
+/**
+ * 从 LangGraph 的 interrupt 事件里取出「要问用户的问题」。
+ *
+ * 跟 HITL 的 `action_requests` 是**两套载荷**：HITL 问的是「这次工具调用
+ * 放不放行」，ask_user 问的是「这里需要你拍板」。两者都走 `__interrupt__`，
+ * 靠 `value.type === "ask_user"` 区分（后端 `stupid_code/graph/ask_user.py`）。
+ *
+ * 恢复时发的 `command.resume` 形状也不同：HITL 是 `{decisions:[...]}`，
+ * ask_user 是 `{type:"ask_user", answers:{...}}`——所以前端必须先分清
+ * 挂起的是哪一种，才知道该回什么。
+ */
+export function parseAskUserInterrupts(payload: Record<string, unknown>): AskUserRequest | null {
+  const raw = payload['__interrupt__']
+  if (!Array.isArray(raw)) return null
+
+  for (const item of raw) {
+    const value = asRecord(asRecord(item).value)
+    if (value.type !== 'ask_user') continue
+
+    const rawQuestions = Array.isArray(value.questions) ? value.questions : []
+    const questions: AskUserQuestion[] = []
+    for (const rawQuestion of rawQuestions) {
+      const rec = asRecord(rawQuestion)
+      const id = typeof rec.id === 'string' ? rec.id : ''
+      const question = typeof rec.question === 'string' ? rec.question : ''
+      // 没有 id 或没有正文 = 后端没归一好，这题没法作答，直接丢掉
+      if (!id || !question) continue
+      const kind = rec.kind === 'single' || rec.kind === 'multiple' ? rec.kind : 'text'
+      const options = Array.isArray(rec.options)
+        ? rec.options.filter((o): o is string => typeof o === 'string')
+        : []
+      questions.push({ id, question, kind, options, required: rec.required !== false })
+    }
+    if (questions.length === 0) continue
+    return { questions }
+  }
+  return null
+}
+
 export interface Normalizer {
   push: (evt: SseEvent) => NormalizedEvent[]
   reset: () => void
+}
+
+/**
+ * 把 `__interrupt__` 里的中断解析成事件。
+ *
+ * 一个 chunk 里实际上只会有一种中断——后端的挂起点是串行的（先审批、后提问，
+ * 或者反过来），一次只挂一个。但两种都收下：认错一边就把另一边丢了，
+ * 那种情况下卡片永远不出现。
+ */
+function parseInterruptEvents(payload: Record<string, unknown>): NormalizedEvent[] {
+  const out: NormalizedEvent[] = []
+  const askUser = parseAskUserInterrupts(payload)
+  if (askUser) out.push({ type: 'ask_user', request: askUser })
+  const requests = parseInterrupts(payload)
+  if (requests) out.push({ type: 'interrupt', requests })
+  return out
 }
 
 /**
@@ -371,8 +430,8 @@ export function createEventNormalizer(): Normalizer {
   /** LangGraph 原生 updates：{ 节点名: { messages: [...] } } */
   function fromUpdates(payload: Record<string, unknown>): NormalizedEvent[] {
     // interrupt 单独占一个 chunk，键就是 __interrupt__
-    const requests = parseInterrupts(payload)
-    if (requests) return [{ type: 'interrupt', requests }]
+    const interrupts = parseInterruptEvents(payload)
+    if (interrupts.length > 0) return interrupts
 
     const out: NormalizedEvent[] = []
     for (const nodeUpdate of Object.values(payload)) {
@@ -394,8 +453,8 @@ export function createEventNormalizer(): Normalizer {
   /** LangGraph 原生 values：完整状态，只用于补 todo 这类幂等快照 */
   function fromValues(payload: Record<string, unknown>): NormalizedEvent[] {
     // 平台在某些模式下会把 interrupt 放进 values
-    const requests = parseInterrupts(payload)
-    if (requests) return [{ type: 'interrupt', requests }]
+    const interrupts = parseInterruptEvents(payload)
+    if (interrupts.length > 0) return interrupts
 
     const messages = payload.messages
     if (!Array.isArray(messages)) return []

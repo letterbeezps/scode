@@ -15,10 +15,17 @@
  * 另外平台的 Thread 结构没有 title 字段，标题走 metadata.title。
  */
 import { request, isMockMode } from './client'
-import { parseInterrupts, parseSubagentSessions, textOf, thinkingOf } from './events'
+import {
+  parseAskUserInterrupts,
+  parseInterrupts,
+  parseSubagentSessions,
+  textOf,
+  thinkingOf,
+} from './events'
 import { mockThreads } from './mock'
 import type {
   ApprovalRequest,
+  AskUserRequest,
   Message,
   MessagePart,
   SubagentSession,
@@ -141,6 +148,13 @@ export interface ThreadSnapshot {
   /** 平台已经持久化的 interrupt，刷新后用它重建审批卡片 */
   interrupts: ApprovalRequest[]
   /**
+   * 平台已经持久化的「问用户」中断，刷新后用它重建提问卡片。
+   *
+   * 跟 `interrupts` 是两回事：前者是审批（放行工具调用），后者是提问
+   * （等用户给答案）。两种中断的后端挂起点是串行的，一次只会挂一种。
+   */
+  askUser: AskUserRequest | null
+  /**
    * 子 agent 的会话过程（一次委派 = 一份）。
    *
    * 来自图状态里的 `scode_subagent_sessions` 通道——后端把子 agent 的
@@ -158,8 +172,9 @@ export async function loadThreadSnapshot(threadId: string): Promise<ThreadSnapsh
     : []
   const rawInterrupts = Array.isArray(state.interrupts) ? state.interrupts : []
   const interrupts = parseInterrupts({ __interrupt__: rawInterrupts }) ?? []
+  const askUser = parseAskUserInterrupts({ __interrupt__: rawInterrupts })
   const subagentSessions = parseSubagentSessions(values[SUBAGENT_SESSIONS_KEY])
-  return { rawMessages, next, interrupts, subagentSessions }
+  return { rawMessages, next, interrupts, askUser, subagentSessions }
 }
 
 /**

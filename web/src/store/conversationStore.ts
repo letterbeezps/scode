@@ -11,6 +11,7 @@ import { ApiError, errorMessage } from '../api/client'
 import {
   cancelRun as cancelRunApi,
   joinRunStream,
+  resumeAskUser,
   resumeRun,
   streamRun,
   type RunHandlers,
@@ -22,6 +23,8 @@ import { useSettingsStore } from './settingsStore'
 import type {
   ApprovalDecision,
   ApprovalRequest,
+  AskUserAnswers,
+  AskUserRequest,
   Message,
   RunOptions,
   SubagentSession,
@@ -102,6 +105,21 @@ export interface PendingApproval {
   requests: ApprovalRequest[]
 }
 
+/**
+ * 一组待用户回答的问题。
+ *
+ * 和 `PendingApproval` 是两回事：审批是「这次工具调用放不放行」，
+ * 提问是「这里需要你拍板」。后端的挂起点串行，一次只挂一种。
+ */
+export interface PendingAskUser {
+  /** 卡片 id，用来定位要改状态的那一段 */
+  id: string
+  /** 属于哪个线程（恢复时要用它发请求） */
+  threadId: string
+  /** 待回答的问题 */
+  request: AskUserRequest
+}
+
 export interface ConversationState {
   /**
    * 线程列表。
@@ -139,6 +157,8 @@ export interface ConversationState {
   cancelRequested: boolean
   /** 图挂起等人工确认时的待办动作 */
   pendingApproval: PendingApproval | null
+  /** 图挂起等用户回答问题时的待答问题 */
+  pendingAskUser: PendingAskUser | null
 
   loadThreads: () => Promise<void>
   createThread: () => Promise<string | null>
@@ -155,6 +175,16 @@ export interface ConversationState {
    * 整个运行报错。
    */
   decideApproval: (decisions: ApprovalDecision[]) => void
+  /**
+   * 提交这组问题的答案，让图从提问那个点继续跑。
+   *
+   * 答案的 key 是后端给的题目 id，必须原样回传——后端按 id 取答案，
+   * 对不上就当这题没答。
+   *
+   * `skip: true` 表示用户选择「让 agent 自己决定」：跳过必答题检查，
+   * 发一个空答案表过去，后端会告诉模型「用户没有回答这些问题」。
+   */
+  answerAskUser: (answers: AskUserAnswers, options?: { skip?: boolean }) => void
   /** 记一份子 agent 会话（流式事件或从 /state 还原时都会调） */
   putSubagentSession: (threadId: string, session: SubagentSession) => void
   clearError: () => void
@@ -243,7 +273,9 @@ function stripUnresolvedTools(messages: Message[]): Message[] {
   return next
 }
 
-/** 用持久化的 state.interrupts 重建审批卡片（刷新/断线后的关键一步） */
+/**
+ * 用持久化的 state.interrupts 重建审批卡片（刷新/断线后的关键一步）
+ */
 function presentInterrupt(threadId: string, requests: ApprovalRequest[], messages: Message[]): void {
   const id = nextId('approval')
   const cleaned = stripUnresolvedTools(messages)
@@ -262,6 +294,37 @@ function presentInterrupt(threadId: string, requests: ApprovalRequest[], message
       pendingMessage: pending,
       pendingThreadId: threadId,
       pendingApproval: { id, threadId, requests },
+      isGenerating: false,
+      recovering: false,
+      cancelRequested: false,
+    }
+  })
+}
+
+/**
+ * 用持久化的 state.interrupts 重建提问卡片（刷新/断线后的关键一步）。
+ *
+ * 跟 `presentInterrupt` 是两条路：后端的挂起点串行，一次只挂一种，
+ * 所以这里不会和审批卡片同时出现。
+ */
+function presentAskUser(threadId: string, request: AskUserRequest, messages: Message[]): void {
+  const id = nextId('askuser')
+  const cleaned = stripUnresolvedTools(messages)
+  const pending = emptyAssistant(threadId)
+  pending.parts = [{ kind: 'ask_user', id, request, status: 'pending' }]
+
+  useConversationStore.setState((prev) => {
+    const thread = prev.threads?.find((item) => item.thread_id === threadId)
+    const next = {
+      messages: { ...prev.messages, [threadId]: cleaned },
+      titles: { ...prev.titles, [threadId]: deriveTitle(thread, cleaned) },
+    }
+    if (prev.activeThreadId !== threadId) return next
+    return {
+      ...next,
+      pendingMessage: pending,
+      pendingThreadId: threadId,
+      pendingAskUser: { id, threadId, request },
       isGenerating: false,
       recovering: false,
       cancelRequested: false,
@@ -294,6 +357,14 @@ async function refreshThread(threadId: string): Promise<void> {
       return
     }
 
+    if (snapshot.askUser) {
+      const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages, {
+        unresolvedToolCalls: 'pending',
+      })
+      presentAskUser(threadId, snapshot.askUser, messages)
+      return
+    }
+
     if (snapshot.next.length > 0) {
       const runs = await threadApi.listRuns(threadId)
       const active = runs.find(isActiveRun)
@@ -323,6 +394,7 @@ async function refreshThread(threadId: string): Promise<void> {
         isGenerating: false,
         recovering: false,
         pendingApproval: null,
+        pendingAskUser: null,
         cancelRequested: false,
       }
     })
@@ -380,6 +452,16 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
         return
       }
 
+      if (snapshot.askUser) {
+        const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages, {
+          unresolvedToolCalls: 'pending',
+        })
+        restoreSubagentSessions(threadId, snapshot.subagentSessions)
+        presentAskUser(threadId, snapshot.askUser, messages)
+        recoveryRunId = null
+        return
+      }
+
       if (snapshot.next.length === 0) {
         const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages)
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
@@ -421,6 +503,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
                 isGenerating: false,
                 recovering: false,
                 pendingApproval: null,
+                pendingAskUser: null,
                 cancelRequested: false,
                 error: '上次运行已中断，未收到最终结果',
               }
@@ -493,6 +576,7 @@ async function cancelRecovery(threadId: string | null): Promise<void> {
         isGenerating: false,
         recovering: false,
         pendingApproval: null,
+        pendingAskUser: null,
         cancelRequested: false,
       }
     })
@@ -503,6 +587,7 @@ async function cancelRecovery(threadId: string | null): Promise<void> {
       pendingMessage: null,
       pendingThreadId: null,
       pendingApproval: null,
+      pendingAskUser: null,
       cancelRequested: false,
     })
   }
@@ -641,6 +726,30 @@ function createRunHandlers(threadId: string, options: RunHandlerOptions = {}): R
       })
     },
 
+    onAskUser(request) {
+      // 问用户：跟审批是两套卡片，一次只挂一种。
+      if (request.questions.length === 0) return
+      const id = nextId('askuser')
+      const state = useConversationStore.getState()
+
+      if (state.pendingMessage) {
+        patchPending((msg) => ({
+          ...msg,
+          parts: [...msg.parts, { kind: 'ask_user', id, request, status: 'pending' }],
+        }))
+      } else {
+        const pending = emptyAssistant(threadId)
+        pending.parts = [{ kind: 'ask_user', id, request, status: 'pending' }]
+        useConversationStore.setState({ pendingMessage: pending, pendingThreadId: threadId })
+      }
+
+      useConversationStore.setState({
+        pendingAskUser: { id, threadId, request },
+        isGenerating: false,
+        recovering: false,
+      })
+    },
+
     onConnectionLost(runId) {
       if (options.recovered) {
         // join 回来的流也断了：退回轮询 state，至少能拿到最终结果
@@ -665,8 +774,9 @@ function createRunHandlers(threadId: string, options: RunHandlerOptions = {}): R
       cancelCurrentRun = null
       const state = useConversationStore.getState()
 
-      // 图挂起等人确认：消息先不落位，等批准/拒绝后继续往这条消息上追加
-      if (state.pendingApproval) {
+      // 图挂起等人确认 / 等人回答：消息先不落位，等用户处理完再继续往这条
+      // 消息上追加
+      if (state.pendingApproval || state.pendingAskUser) {
         useConversationStore.setState({ isGenerating: false, recovering: false })
         return
       }
@@ -718,6 +828,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   error: null,
   cancelRequested: false,
   pendingApproval: null,
+  pendingAskUser: null,
 
   async loadThreads() {
     set({ loading: true })
@@ -777,6 +888,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       pendingMessage: null,
       pendingThreadId: null,
       pendingApproval: null,
+      pendingAskUser: null,
       isGenerating: false,
       recovering: false,
       cancelRequested: false,
@@ -796,7 +908,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const thread = get().threads?.find((t) => t.thread_id === id)
       if (thread) hydrateTaskSettings(thread)
 
-      const active = snapshot.next.length > 0 || snapshot.interrupts.length > 0
+      const active =
+        snapshot.next.length > 0 || snapshot.interrupts.length > 0 || !!snapshot.askUser
       const messages = threadApi.restoreMessages(id, snapshot.rawMessages, {
         unresolvedToolCalls: active ? 'pending' : 'error',
       })
@@ -812,6 +925,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
       if (snapshot.interrupts.length > 0) {
         presentInterrupt(id, snapshot.interrupts, messages)
+        return
+      }
+
+      if (snapshot.askUser) {
+        presentAskUser(id, snapshot.askUser, messages)
         return
       }
 
@@ -844,6 +962,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         isGenerating: false,
         recovering: false,
         pendingApproval: null,
+        pendingAskUser: null,
         cancelRequested: false,
       })
     } catch (err) {
@@ -896,6 +1015,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (!text || state.isGenerating) return
     if (state.pendingApproval) {
       set({ error: '请先批准或拒绝待确认的操作' })
+      return
+    }
+    if (state.pendingAskUser) {
+      set({ error: '请先回答 agent 的问题' })
       return
     }
 
@@ -993,7 +1116,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   cancelRun() {
     const state = get()
     if (!state.isGenerating) return
-    set({ cancelRequested: true, pendingApproval: null, recovering: false })
+    set({ cancelRequested: true, pendingApproval: null, pendingAskUser: null, recovering: false })
 
     // 有活的流（首次运行或 join 回来的流）就交给它收尾；
     // 纯轮询恢复没有 cancelCurrentRun，需要自己停循环并调 cancel 接口
@@ -1050,6 +1173,57 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     cancelCurrentRun = resumeRun(
       pending.threadId,
       decisions,
+      runOptions,
+      // 恢复请求本身也会流式返回；结束后以 state 对齐，补上挂起前后没进 pending 的内容
+      createRunHandlers(pending.threadId, { recovered: true }),
+    )
+  },
+
+  answerAskUser(answers, options) {
+    const pending = get().pendingAskUser
+    if (!pending) return
+
+    // 必答题没答完就不发：后端会把没答的题当成「用户没回答」，
+    // 模型拿到的是残缺的答案，与其发出去不如让用户补上。
+    // 用户明确选择「让它自己决定」时跳过这个检查。
+    const missing = pending.request.questions.filter((question) => {
+      if (!question.required) return false
+      const value = answers[question.id]
+      if (value === undefined) return true
+      if (Array.isArray(value)) return value.length === 0
+      return value.trim() === ''
+    })
+    if (missing.length > 0 && !options?.skip) {
+      set({ error: '还有必答的问题没回答' })
+      return
+    }
+
+    // 先把卡片状态落定，防止连点两次发两次恢复请求；恢复请求本身也是流式运行
+    set({ pendingAskUser: null, recovering: false, isGenerating: true, pendingThreadId: pending.threadId })
+    if (!get().pendingMessage) {
+      // 从 /state 恢复出来的提问卡片可能没有 pendingMessage（历史里直接挂卡片时）
+      const pendingMessage = emptyAssistant(pending.threadId)
+      set({ pendingMessage, pendingThreadId: pending.threadId })
+    }
+    patchPending((msg) => ({
+      ...msg,
+      parts: msg.parts.map((part) =>
+        part.kind === 'ask_user' && part.id === pending.id
+          ? { ...part, status: 'answered' as const }
+          : part,
+      ),
+    }))
+
+    // 任务参数照样原样带回去：工作空间、档位、模型、skill 都跟发起那轮一致。
+    const taskSettings = useTaskStore.getState().resolve(pending.threadId)
+    const runOptions: RunOptions = {
+      ...taskSettings,
+      model: useSettingsStore.getState().selectedId,
+    }
+
+    cancelCurrentRun = resumeAskUser(
+      pending.threadId,
+      answers,
       runOptions,
       // 恢复请求本身也会流式返回；结束后以 state 对齐，补上挂起前后没进 pending 的内容
       createRunHandlers(pending.threadId, { recovered: true }),
