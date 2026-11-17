@@ -255,20 +255,23 @@ function stripUnresolvedTools(messages: Message[]): Message[] {
         .filter((call) => call.status === 'pending' || call.status === 'running')
         .map((call) => call.id),
     )
-    if (unresolved.size === 0) return next
+    // 这条消息没有未解决的调用 → **继续看更早的消息**。
+    // 早先写成 `return next`，等于只看最后一条 assistant 消息：更早的未解决
+    // 调用（上一轮被中断的工具）会留在历史里，卡在「运行中」不动。
+    if (unresolved.size === 0) continue
 
     const parts = message.parts.filter(
       (part) => !(part.kind === 'tool' && unresolved.has(part.call.id)),
     )
-    if (parts.length === 0) next.splice(index, 1)
-    else {
-      next[index] = {
-        ...message,
-        parts,
-        tool_calls: (message.tool_calls ?? []).filter((call) => !unresolved.has(call.id)),
-      }
+    if (parts.length === 0) {
+      next.splice(index, 1)
+      continue
     }
-    return next
+    next[index] = {
+      ...message,
+      parts,
+      tool_calls: (message.tool_calls ?? []).filter((call) => !unresolved.has(call.id)),
+    }
   }
   return next
 }
