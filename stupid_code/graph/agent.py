@@ -3,6 +3,7 @@ from deepagents import RubricMiddleware, create_deep_agent
 from stupid_code.config.model import load_model
 from stupid_code.config.prompts import SYSTEM_PROMPT
 from stupid_code.config.subagent import load_subagents
+from stupid_code.graph.ask_user import AskUserMiddleware
 from stupid_code.graph.backend import build_backend
 from stupid_code.graph.compaction import (
     build_compaction_middleware,
@@ -109,6 +110,12 @@ graph = create_deep_agent(
     # （prompt-caching 的断点落在那一块上）。skill 块在记忆块之前，同样在
     # 缓存范围内。
     #
+    # ask_user 中间件同样排在记忆中间件前面：它往系统提示词里追加一段
+    # 「什么时候该问用户」的说明，排在后面会把记忆块挤到最后一块之外。
+    # 它挂在 after_model 上——模型这一轮调了 ask_user 就在那里挂起，
+    # 前端弹卡片问用户；**工具一个都还没执行**，恢复时不会重复跑副作用
+    # （见 graph/ask_user.py 的模块 docstring）。
+    #
     # 重复调用中间件排在最后：它只在工具调用的路径上插一刀（拦截同一个 tool
     # 用同一组参数反复失败），不碰提示词、不碰模型，跟别人的顺序无关。
     # 它靠扫消息历史判定连续失败，不写图状态，所以放在哪都不影响别的中间件。
@@ -127,6 +134,8 @@ graph = create_deep_agent(
         build_compaction_tool_middleware(compaction),
         # skill：发现全局 + 项目级两份目录，并把用户勾选的钉进上下文
         build_skills_middleware(backend),
+        # 问用户：模型遇到需要拍板的地方时调 ask_user，图挂起等回答
+        AskUserMiddleware(),
         build_memory_middleware(),
         RepeatedCallMiddleware(),
         # 验收闭环：见上面的 rubric 说明。挂在最后（after_agent 钩子，
