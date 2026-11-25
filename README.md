@@ -16,7 +16,7 @@
 - **后端**（`stupid_code/`）—— 基于 Deep Agents + LangGraph 的 Agent Server，真实磁盘 + 本机 shell，`uv run scode` 起在 `127.0.0.1:2024`
 - **前端**（`web/`）—— 独立的 Vite + React SPA，5173，通过 HTTP 调后端
 
-agent 能读写工作空间里的文件、跑 shell、多轮对话、流式输出、子 agent 委派、跨会话长期记忆、危险命令人工确认、运行期切模型、手动压缩历史、加载 skill。
+agent 能读写工作空间里的文件、跑 shell、多轮对话、流式输出、子 agent 委派、跨会话长期记忆、危险命令人工确认、运行期切模型、手动压缩历史、加载 skill、问用户、任务清单、`/goal` 目标模式。
 
 **当前状态**：后端能力均已落地，前端已连真后端完成整轮对话。
 
@@ -150,7 +150,7 @@ result = agent.invoke({"messages": "Research LangGraph and write a summary"})
 - **API key 走 `conf/config.toml`**，已 gitignore，别硬编码进代码。
 - **别给 `create_deep_agent()` 传 `checkpointer`** —— `langgraph dev` 会直接抛 ValueError（持久化由平台接管）。
 
-更多硬约束见 [`AGENTS.md`](AGENTS.md)（20 条，每条一句结论 + 一句原因）。
+更多硬约束见 [`AGENTS.md`](AGENTS.md)（27 条，每条一句结论 + 一句原因）。
 
 ---
 
@@ -173,6 +173,7 @@ result = agent.invoke({"messages": "Research LangGraph and write a summary"})
 | [`docs/learning-path.md`](docs/learning-path.md) | Deep Agents 给了什么、三层关系、按 skill 的学习路线 |
 | [`docs/overall-design.md`](docs/overall-design.md) | 目标架构、前后端接口契约、安全设计 |
 | [`docs/frontend-design.md`](docs/frontend-design.md) | 前端界面与交互设计 |
+| [`docs/plan-then-exec.md`](docs/plan-then-exec.md) | plan-then-exec 能力：任务清单、持久化与崩溃恢复、压缩对清单可见性的影响 |
 | [`stupid_code/README.md`](stupid_code/README.md) · [`API.md`](stupid_code/API.md) | 后端启动说明 · 当前可用端点清单 |
 | [`web/README.md`](web/README.md) | 前端说明与接口契约 |
 | [`AGENTS.md`](AGENTS.md) | 给编码 Agent 的硬约束清单 |
