@@ -46,7 +46,7 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 
 | 路径 | 内容 |
 |---|---|
-| `stupid_code/graph/` | `agent.py` 建图 · `backend.py` 磁盘+shell · `subagent_policy.py` 子 agent 策略 · `subagent_trace.py` 子 agent 会话 transcript · `run_context.py` 任务参数 schema · `workspace.py` 工作空间 · `memory.py`+`paths.py` 长期记忆/路径常量 · `skills.py` skill · `model_switch.py` 切模型 · `compaction.py` 压缩 · `mcp.py` MCP · `permissions.py` 人工确认 · `ask_user.py` 问用户 · `repeated_calls.py` 重复失败拦截 · `persistence.py` SQLite |
+| `stupid_code/graph/` | `agent.py` 建图 · `backend.py` 磁盘+shell · `subagent_policy.py` 子 agent 策略 · `subagent_trace.py` 子 agent 会话 transcript · `run_context.py` 任务参数 schema · `workspace.py` 工作空间 · `memory.py`+`paths.py` 长期记忆/路径常量 · `skills.py` skill · `todo.py` 任务清单 · `model_switch.py` 切模型 · `compaction.py` 压缩 · `mcp.py` MCP · `permissions.py` 人工确认 · `ask_user.py` 问用户 · `repeated_calls.py` 重复失败拦截 · `persistence.py` SQLite |
 | `stupid_code/config/` | 读 `conf/` 下三个配置：`model.py` / `subagent.py` / `mcp.py`；`prompts.py` 是系统提示词 |
 | `stupid_code/admin/` | `/admin` 下的接口：`models.py` / `memory.py` / `skills.py`（共用 `common.py` 的工作空间解析）；`workspaces.py` 是 `POST /workspaces/pick` |
 | `web/src/` | `api/` 通信层（`mock/` 在真实 API 函数内部按 `isMockMode` 分支，**同名同用途的主要接口签名**）· `store/` Zustand · `components/` `pages/` `lib/` |
@@ -56,7 +56,7 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 
 ## 硬约束
 
-动手前至少扫一遍这 23 条。每条末尾的 **→** 指向后端文档的对应小节（个别指向 README），细则在那里。
+动手前至少扫一遍这 25 条。每条末尾的 **→** 指向后端文档的对应小节（个别指向 README），细则在那里。
 
 1. **clone 后先装参考资料**：`.agents/` 和 `.claude/` 是 gitignore 的，跑
    `npx skills add langchain-ai/langchain-skills --skill '*' --yes`，否则编码 Agent 看不到它们。
@@ -116,7 +116,10 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 
 14. **压缩历史用 `graph/compaction.py` 的 `CompactionMiddleware`**。① `.name` 报成**框架自带那一份的公开别名**（从框架问出来，
     不写死字面量）；② 用 `summarizer=` 这个公开扩展点接管摘要调用，让摘要用**当前选中的模型**；③ **别用 `RunnableLambda` 包
-    同步函数**。*→ §3.11*
+    同步函数**；④ **压缩时把当前任务清单拼进摘要**——`write_todos` 的工具返回是**一条消息**，第一次压缩后就被折进摘要，
+    模型再也看不见清单（框架往系统提示词里加的只是静态用法说明，不含清单内容）；清单从图状态 `state["todos"]` 取
+    （**压缩不碰它**），经 **contextvar** 传给摘要器——同一实例被所有会话并发用，实例属性会串；**别从消息里解析清单**
+    （那条消息只在第一次压缩前存在，长任务会压缩好几次）。*→ §3.11*
 
 15. **容器里跑有三个坑**：① **`/app`（后端代码）和 `/workspace`（agent 工作空间）必须分开**，合并会让容器直接
     `ModuleNotFoundError`；② **必须 editable 安装**；③ `web/nginx.conf` 里 **`set` 必须写在 `rewrite` 前面**，SSE 那段必须
@@ -173,6 +176,23 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
     会继承父级全部 middleware，是例外**，启用前得先解决子图挂起的回传路径。
     ③ **一轮里多个 `ask_user` 调用时，题目 id 必须在合并后跨调用重排**——各自归一时都从
     `q1` 开始，直接接起来会撞 id，前端按 id 存答案就有一道题的答案被覆盖掉。*→ §3.21*
+24. **任务清单用 `graph/todo.py` 的 `TodoFileMirrorMiddleware`（框架 `TodoListMiddleware` 的子类）**。
+    ① **deepagents 0.7.28 不默认带它**——只有 `openai-codex` 那个 harness profile 会自己挂，
+    本项目的模型命不中，所以**必须显式加**（忘了加模型就没有 `write_todos` 这个工具）。②
+    **`.name` 必须报成框架那份的公开别名**（`TodoListMiddleware.__name__`，从框架问出来）——
+    两份清单中间件同时跑会注册**两个 `write_todos` 工具**，模型的工具 schema 里出现重名项。
+    ③ **排在记忆中间件前面**：它靠 `wrap_model_call` 往系统提示词追加一块，放记忆后面就落到
+    prompt-caching 断点之外、每轮不进缓存。④ **清单写进图状态的 `todos` 键**（框架的
+    `PlanningState`），图状态由平台的 checkpointer 落盘 → **运行崩了清单也还在**，前端从
+    `/threads/{id}/state` 的 `values.todos` 还原。⑤ 另有一份**镜像**写到
+    `<工作空间>/.scode/todos.json`（会话删了也在，agent 自己能 `read_file` 读回来）——
+    镜像写失败**不许打断运行**，它是便利网不是关键路径；异步路径的文件操作必须
+    `asyncio.to_thread`（blockbuster 会拦事件循环里的同步 FS 调用）。*→ §3.22*
+25. **`execute` 的默认超时是 600 秒**（`graph/backend.py` 的 `EXECUTE_TIMEOUT_SECONDS`）。
+    deepagents 的 `LocalShellBackend` 默认只给 **120 秒**，本项目必须覆盖——否则
+    `pnpm build` / `uv sync` / `pytest` 这类命令两分钟就被杀，agent 拿到一个没有线索的
+    tool error，长任务在这里断掉。模型还能在 `execute` 的 `timeout` 参数里单独覆盖
+    （上限 3600 秒，见 `FilesystemMiddleware` 的 `max_execute_timeout`）。*→ §3.23*
 
 ---
 

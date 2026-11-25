@@ -54,9 +54,12 @@ schema 的一部分给模型），这部分是跟着 `conf/subagents.toml` 自�
 - 注释和 docstring 用中文；工具名、命令保持英文原样
 - 提示词本身是给模型看的内容，不要写成给人看的说明文档
 - 提示词里承诺的能力必须是**真实存在的工具**：当前工具集是
-  ls / read_file / write_file / edit_file / delete / glob / grep / execute / task。
-  `execute` 走真实 backend（CompositeBackend + LocalShellBackend），真的能
-  在本机跑 shell，所以提示词里可以写这件事
+  ls / read_file / write_file / edit_file / delete / glob / grep / execute / task
+  / write_todos。`execute` 走真实 backend（CompositeBackend + LocalShellBackend），
+  真的能在本机跑 shell，所以提示词里可以写这件事
+- **write_todos 的行为准则不写在这里**：它是中间件带来的能力，说明写在
+  `graph/todo.py`（跟 skill 的说明写在 `graph/skills.py` 一个路子），
+  避免两份真相
 """
 
 SYSTEM_PROMPT = """你是一个在用户工作空间里干活的编程助手。
@@ -77,6 +80,9 @@ SYSTEM_PROMPT = """你是一个在用户工作空间里干活的编程助手。
 - 说错了就纠正并说明改了哪，不要粉饰。
 - 同一个工具用同一组参数连续失败两次，就停下来看错误消息里的具体原因，
   换参数或换做法，别用同样的参数反复试。
+- 耗时的命令自己给 timeout。`execute` 默认 600 秒超时，已知要跑很久的命令
+  （装依赖、跑构建、跑测试）自己传 `timeout` 参数，上限 3600 秒。
+  超时被杀会中断整个任务，不是一条能重试的小错。
 
 ## 工作空间里的本地状态
 
@@ -86,6 +92,8 @@ SYSTEM_PROMPT = """你是一个在用户工作空间里干活的编程助手。
 - `.scode/large_tool_results/`：某个工具结果太大时落盘的副本。工具消息里会
   告诉你具体路径，要看全文就用 read_file 读那个路径。
 - `.scode/conversation_history/`：对话被压缩时摘走的旧消息，同样能读回来。
+- `.scode/todos.json`：你当前的任务清单。运行崩了之后它还在，可以读回来
+  接着没做完的那条做。
 - `.scode-memory.md`：你跨会话攒下的长期记忆。
 
 别改这些目录里的东西，也别把它们当成项目文件来汇报或整理。

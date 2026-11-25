@@ -47,6 +47,8 @@
 | 21 | 思考预算 + 供应商私有字段 + 流式档位 | §3.18 |
 | 22 | 子 agent 会话 transcript（子 agent 的独立会话页） | §3.19 |
 | 23 | 问用户（ask_user 中间件） | §3.21 |
+| 24 | 任务清单（write_todos） | §3.22 |
+| 25 | execute 默认超时 600 秒 | §3.23 |
 | Security | 安全姿态总表 | §5 |
 | Security | 每条姿态的理由 | §5.1 |
 | Security | 已知缺口（都是「已知的边界」） | §6 |
@@ -167,6 +169,8 @@ stupid-code/
 │   │   ├── permissions.py      # 人工确认的档位与危险判定
 │   │   ├── skills.py           # skill 发现（全局 + 项目级）+ 运行期源 + pin
 │   │   ├── repeated_calls.py   # 拦截同参数反复失败的调用
+│   │   ├── ask_user.py         # 问用户（ask_user 工具 + 中断）
+│   │   ├── todo.py             # 任务清单（write_todos）+ .scode/todos.json 镜像
 │   │   ├── mcp.py              # MCP 工具加载 + 长会话
 │   │   └── persistence.py      # SQLite 工厂：checkpoint/store → ../data/langgraph.db
 │   ├── config/
@@ -215,8 +219,9 @@ pickle 换成 SQLite，路径由 `__file__` 算（与 CWD 解耦）。`deepagent
 SQLite），但「有哪些会话」只存在那个 pickle 里——删掉 `.langgraph_api/` 后平台认不出
 这些 thread（`GET /threads/{id}/state` 报 404），哪怕 checkpoint 完好。
 
-`.langgraph_api/` 里的文件名是平台写死的（`langgraph_runtime_inmem/database.py:99`、
-`store.py:83`、`checkpoint.py:69`），**路径跟着启动目录走**——换工作空间就换一份清单。
+`.langgraph_api/` 里的文件名是平台写死的（实测平台 0.16.1 写的是
+`.langgraph_ops.pckl`、`.langgraph_checkpoint.N.pckl`、`store.pckl`），**路径跟着启动
+目录走**——换工作空间就换一份清单。
 
 ### 2.2 `langgraph.json` 里的硬编码路径（三个文件、四条 path）
 
@@ -1187,6 +1192,30 @@ deepagents 按中间件的 `.name` 合并：**名字撞上已有槽位就原地�
 `read_file` 读回来。所以压缩不是「丢历史」，是「把历史挪进文件」。
 （这个目录已经加进 `.gitignore`——它是工作空间本地状态，跟 `.scode-memory.md` 同类。）
 
+**关键发现四：压缩之后模型就看不见任务清单了**
+
+`write_todos` 的工具返回是**一条消息**（`ToolMessage("Updated todo list to [...]")`）。
+框架的 `TodoListMiddleware` 往系统提示词里追加的只是**静态用法说明**，不含清单内容
+（`langchain/agents/middleware/todo.py:231-256`）——所以清单给模型的唯一途径就是
+那条消息。压缩把它折进摘要，模型就不知道自己规划过什么、做到哪一步。
+
+**清单的权威副本在图状态 `state["todos"]`**，而框架的压缩**不碰它**（只重写
+`messages`）。本项目在压缩时把当前清单**确定性地拼到摘要文本末尾**——不经 LLM：
+摘要模型自由发挥就可能漏条目，而清单漏一条等于那条活儿人间蒸发。
+
+**为什么不放系统提示词**：清单是「这次任务」的进度，属于任务的历史，不该占常驻
+提示词；而且清单每次 `write_todos` 都变，放系统提示词里等于每轮都在破坏 prompt
+缓存前缀，放摘要里则「几次压缩才动一次」。
+
+**为什么不从消息里解析清单**：那条工具返回**只在第一次压缩前**存在于消息里，
+第一次压缩后就被折进摘要、再也找不到了——长任务恰恰会压缩好几次。
+
+**怎么把状态传给摘要器**：框架的摘要器只拿到「待总结的消息」，拿不到图状态。
+中间件入口（`wrap_model_call` / `awrap_model_call`，以及 `compact_conversation`
+工具的 `wrap_tool_call`）把 `request.state["todos"]` 放进一个 **contextvar**，
+摘要器读出来拼上去。用 contextvar 而不是实例属性：同一个中间件实例被所有会话
+并发使用，实例属性会串（A 会话的清单漏进 B 会话的摘要）。
+
 **前端**
 
 - `web/src/lib/commands.ts`：命令表。加新命令不用改接口——命令就是一条普通消息，
@@ -1254,6 +1283,21 @@ deepagents 按中间件的 `.name` 合并：**名字撞上已有槽位就原地�
   受影响的只有「按 profile 算的超预算兜底」这条判断。
 - **`/compaction` 只在「最后一条用户消息」是命令时才触发**：命令消息会留在对话里
   （模型要看到它），判断成「出现过就行」会导致下一轮又压一次
+- **压缩后模型看到的历史 = `[摘要消息] + 原始消息[cutoff:]`**（deepagents
+  `middleware/summarization.py:861` 的 `_apply_event_to_messages`）。原始消息**一条
+  没删**，还在 `state["messages"]` 里；压缩靠私有 `_summarization_event` 表达。
+  所以摘要消息是模型压缩后看到的**第一条**——任务清单放这里最合适
+- **摘要消息不在 `values["messages"]` 里**，只在 `_summarization_event.summary_message`
+  里 → 前端渲染的是原始全量历史，**不会多出一个奇怪的用户气泡**
+- **压缩两次之后 agent 仍完整记得清单**（真实后端 + 真实模型 MiniMax-M3 实测）：
+  列清单 → **删掉 `.scode/todos.json` 镜像** → `/compaction` → 再聊一轮 →
+  `/compaction` → 「照抄你的任务清单，不要读文件」→ agent 逐条答出三条（含状态），
+  并自述「凭上文摘要中的记录复述，未读取文件」。
+  **删镜像这步是必须的**：不删的话 agent 会去读那个文件，测出来「记得住」但证明不了
+  是摘要里的
+- **直接看摘要消息的原文**：`GET /threads/{id}/state` 的
+  `values._summarization_event.summary_message.content` 里能看到我们拼的那节
+  （`## 当前任务清单` + 每行 `- [状态] 内容`），落在 `<summary>` 标签内
 
 ### 3.12 Docker 运行（后端 + 前端）
 
@@ -1990,9 +2034,22 @@ During task with name 'WorkspaceMiddleware.before_agent'
 - **顶掉靠 `.name` 报成框架自带那一份的公开别名**（`SkillsMiddleware.__name__`）——
   **从框架那里问出来，不写死字面量**：框架升级改了公开别名，写死的字符串就对不上 →
   静默变成两份 skill 中间件同时跑 ✔
-- **skill 块排在记忆块之前**——记忆块仍在最后一块，prompt-caching 的断点落在
-  记忆块上，前面的块（含 skill 块）全在缓存前缀里 ✔
-  （这靠「不给 `create_deep_agent(skills=...)`」实现，见 `graph/agent.py` 的注释）
+- **skill 块排在记忆块之后**——⚠️ 真实块序（2026-11-23 在真实图上抓
+  `ChatAnthropic.invoke` 的入参拿到）：
+  `作者提示词 → shell 路径 → 工作空间 → 问用户 → 任务清单 → 长期记忆 → 技能库`。
+  机制：**不给 `create_deep_agent(skills=...)` 并不能躲开 core 槽位**——deepagents
+  0.7.28 的 `_passed_skills_sources` 会从我们传进去的中间件里认出
+  `SkillsMiddleware`（`isinstance` + `.name` 都对得上），**自己推断出 `skills`**，
+  在 core 栈的 skills 槽位放一份框架自带的 `SkillsMiddleware`；我们那份按 `.name`
+  原地替换掉它，而自定义中间件整块是**插在那个槽位上**的——替换完的 skill
+  中间件被推到自定义块的末尾。
+  **代价**：记忆块不再是最后一块，技能块落在 prompt-caching 断点之外，每轮不进缓存
+  （断点本身仍然落在记忆块上，MemoryMiddleware 往它当时看到的最后一块加
+  `cache_control`）。
+  **为什么维持现状**：要让 skill 块回到记忆块前面，只能让它不进 core 槽位——那要改
+  `.name`；而 `_passed_skills_sources` 正是靠 `.name == "SkillsMiddleware"` 认出它、
+  并把 skill 源传给 general-purpose 子 agent 的。改了 `.name`，子 agent 就失去 skill。
+  取舍留到专门改这块时再定。
 
 **pin（勾选的 skill 钉进上下文）**
 
@@ -2531,6 +2588,92 @@ interleaved_thinking = true
 - 前端卡片：选择题渲染成按钮组、文本题渲染成输入框；必答题没答完时「提交回答」不可点，
   答完才变可点；「让它自己决定」发空答案表，后端如实告诉模型用户没回答。
 
+### 3.22 任务清单（`write_todos`）
+
+**是什么**：一个中间件（`graph/todo.py` 的 `TodoFileMirrorMiddleware`）——模型用
+`write_todos` 工具把一份任务清单写进图状态，用来规划长任务、跟踪进度。前端侧边栏
+「待办」那一栏就是这份清单。
+
+**要解决什么**：没有清单的时候，长任务的进度只存在于模型脑子里——它做完哪一步、
+卡在哪一步，模型自己知道，用户看不到，**运行一崩更是全没了**。
+
+**deepagents 0.7.28 不默认带它**。框架只有 `openai:gpt-5.x-codex` 那一个 harness
+profile 会自己挂 `TodoListMiddleware`（`deepagents/profiles/harness/_openai_codex.py`，
+它带的原因是 Codex 的系统提示词里引用了 `write_todos`），本项目的模型命不中这个
+profile，所以**必须显式加**——忘了加，模型就没有 `write_todos` 这个工具。
+
+`.name` 报成框架那份的公开别名（`TodoListMiddleware.__name__`，从框架问出来的），
+靠 deepagents「同名原地替换」的合并规则顶掉框架自己那份。两份清单中间件同时跑会
+注册**两个 `write_todos` 工具**，模型的工具 schema 里出现重名项。
+
+**清单存在哪：两处**
+
+| 落点 | 作用 | 谁是真相 |
+|---|---|---|
+| 图状态的 `todos` 键 | 跟会话一起进平台的 checkpointer（§4.2 的 SQLite），前端从 `/threads/{id}/state` 的 `values.todos` 读 | ✅ |
+| `<工作空间>/.scode/todos.json` | 兜底镜像：会话删了也在，可以拿去新会话接着做；agent 自己能 `read_file("/.scode/todos.json")` 读回来 | ❌ 快照 |
+
+镜像写失败**不许打断运行**——它是便利网，不是关键路径（清单的权威副本已经进
+checkpoint 了）。异步路径的文件操作必须 `asyncio.to_thread`：langgraph dev 装了
+blockbuster，事件循环里直接写文件会抛 BlockingError，整个 run 挂掉。
+
+镜像的粒度是**工作空间**，不是会话：同一个工作空间开两个会话，清单文件会被后写的
+那份盖掉。图状态那份不受影响（按 thread 存）。
+
+**挂在 `wrap_tool_call` 上而不是 `after_model`**：清单是在工具节点里更新的，
+`after_model` 要等下一轮模型调用才看得到新值——那正好错过「写完清单就崩」的场景。
+
+**位置**：排在记忆中间件**前面**。它靠 `wrap_model_call` 往系统提示词追加一块说明，
+放记忆后面就落到 prompt-caching 断点之外、每轮不进缓存。它**不进** core 栈的固定
+槽位，所以列表里的位置就是它的最终位置（跟 skill 中间件不一样，见 §3.15）。
+
+**压缩之后模型还看得见清单吗**：看得见——**压缩时会把当前清单拼进摘要**
+（§3.11 的「关键发现四」）。框架本身做不到这件事：`write_todos` 的工具返回是一条
+消息，压缩就把它折进摘要了；清单的权威副本在图状态 `state["todos"]`，由压缩中间件
+从那里取、拼到摘要末尾。
+
+**踩过的坑**：
+
+- **`get_output_schema()` 会抛 `PydanticForbiddenQualifier`**。框架的 `PlanningState`
+  把 `todos` 标成 `Annotated[NotRequired[list[Todo]], OmitFromInput]`，pydantic 建
+  模型时不容许 `NotRequired`。这是**框架自带的问题**，本项目在加清单之前就撞过
+  （`SubagentSessionState` 的字段同样带 `NotRequired`）。**不影响运行**——平台的
+  Python 侧根本不调 `get_output_schema()`（只有 `langgraph_api/js/remote.py` 那个
+  JS 客户端调），`/threads/{id}/state` 直接返回 checkpoint 的原始 values。
+- **`OmitFromInput` 不影响前端**：它只排除输入 schema，输出 schema 里有 `todos`，
+  所以 `values.todos` 拿得到。
+
+**已验证的事实**（2026-11-23，假模型脚本 + 真实图抓取）：
+
+- 真实图上 `write_todos` 工具**只注册一个**（26 个工具里数出来的）。
+- 清单进了图状态：`invoke` 返回的 `result["todos"]` 就是新清单。
+- 真实图上的系统提示词块序（抓 `ChatAnthropic.invoke` 的入参拿到）：
+  `作者提示词 → shell 路径 → 工作空间 → 问用户 → 任务清单 → 长期记忆 → 技能库`
+  ——清单块在记忆块前面（断点之内）✅。
+- 镜像文件写到 `<工作空间>/.scode/todos.json`，内容跟图状态一致，带 `updated_at`
+  和 `thread_id`。
+- 平台 `/threads/{id}/state` 的 `values.todos` 能拿到清单（`langgraph_api/state.py`
+  直接回 `state.values`，不按 schema 过滤）。
+
+### 3.23 `execute` 的默认超时（600 秒）
+
+**是什么**：`graph/backend.py` 的 `EXECUTE_TIMEOUT_SECONDS = 600`，传给
+`LocalShellBackend(timeout=...)`。
+
+**要解决什么**：deepagents 的 `LocalShellBackend` 默认只给 **120 秒**
+（`deepagents/backends/local_shell.py` 的 `DEFAULT_EXECUTE_TIMEOUT`），本项目原来
+没覆盖它。于是 `pnpm build` / `uv sync` / `pytest` / `docker build` 这类命令两分钟
+就被 `subprocess.run(timeout=...)` 杀掉，agent 拿到一条**没有线索的 tool error**——
+它不知道是命令跑太久被杀了，只能重试或者放弃。**长任务在这里断掉**，而且报错信息
+完全指不到真正的原因。
+
+这个值是**默认值**，不是上限：模型可以在 `execute` 的 `timeout` 参数里单独覆盖
+（上限 3600 秒，见 `FilesystemMiddleware` 的 `max_execute_timeout`）。系统提示词里
+也教了模型一句「耗时的命令自己给 timeout」。
+
+**排查长任务失败时的顺序**：先看是不是 shell 命令超时（tool error 里有没有超时
+字样、命令本身是不是构建/装包/跑测试），再看上下文窗口、最后看模型侧的报错。
+
 ## 4. 关键机制速查
 
 ### 4.1 图的构建（`graph/agent.py`）
@@ -2573,6 +2716,8 @@ graph = create_deep_agent(
         build_skills_middleware(backend),
         # 问用户：模型调 ask_user 时在这里挂起等回答（见 §3.21）
         AskUserMiddleware(),
+        # 任务清单：必须在记忆中间件前面（见 §3.22）
+        build_todo_middleware(),
         build_memory_middleware(),
         RepeatedCallMiddleware(),
         # 验收闭环（after_agent 钩子，位置不敏感）——见 §3.20
@@ -3416,6 +3561,7 @@ permissions with backends that provide command execution`**
 |---|---|
 | [`docs/overall-design.md`](../overall-design.md) | 目标架构、前后端契约、安全设计 |
 | [`docs/frontend-design.md`](../frontend-design.md) | 前端交互设计 |
+| [`docs/plan-then-exec.md`](../plan-then-exec.md) | plan-then-exec 能力：任务清单、持久化与崩溃恢复、压缩对清单可见性的影响 |
 | [`docs/learning-path.md`](../learning-path.md) | 框架背景与学习路线 |
 | [`stupid_code/API.md`](../../stupid_code/API.md) | 当前实际可用的 HTTP 端点清单（含实测记录） |
 | [`stupid_code/README.md`](../../stupid_code/README.md) | 后端启动说明 |

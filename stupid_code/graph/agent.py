@@ -21,6 +21,7 @@ from stupid_code.graph.run_context import RunContext
 from stupid_code.graph.skills import build_skills_middleware
 from stupid_code.graph.subagent_policy import apply_subagent_policies
 from stupid_code.graph.subagent_trace import SubagentSessionBinder, SubagentSessionState
+from stupid_code.graph.todo import build_todo_middleware
 from stupid_code.graph.workspace import WorkspaceMiddleware
 
 # 真实 backend：文件操作落工作空间的真实磁盘，execute 直接在本机跑 shell。
@@ -110,11 +111,28 @@ graph = create_deep_agent(
     # （prompt-caching 的断点落在那一块上）。skill 块在记忆块之前，同样在
     # 缓存范围内。
     #
+    # ⚠️ 上面这段**跟实际块序对不上**，机制是这样的：deepagents 0.7.28 看到我们
+    # 传了 `SkillsMiddleware`（`isinstance` + `.name` 都对得上），会自己按
+    # `_passed_skills_sources` 在 core 栈的 skills 槽位放一份框架自带的
+    # `SkillsMiddleware`；我们那份按 `.name` 原地替换掉它；而自定义中间件整块是
+    # **插在那个槽位上**的——替换完的 skill 中间件被推到了自定义块的**末尾**。
+    # 真实块序（2026-11-23 在真实图上抓的）：
+    #   作者提示词 → shell 路径 → 工作空间 → 问用户 → 任务清单 → 长期记忆 → 技能库
+    # 记忆块**不是**最后一块，技能块在它后面。断点仍然落在记忆块上
+    # （MemoryMiddleware 往它当时看到的最后一块加 cache_control），代价是
+    # 技能块落在断点之外、每轮不进缓存。
+    # 想把技能块挪到记忆块前面，只能让它不进 core 槽位——那要改 `.name`，
+    # 而改了 `.name`，deepagents 就不会把 skill 源传给 general-purpose 子 agent
+    # 了（子 agent 会失去 skill）。取舍留到专门改这块时再定。
+    #
     # ask_user 中间件同样排在记忆中间件前面：它往系统提示词里追加一段
     # 「什么时候该问用户」的说明，排在后面会把记忆块挤到最后一块之外。
     # 它挂在 after_model 上——模型这一轮调了 ask_user 就在那里挂起，
     # 前端弹卡片问用户；**工具一个都还没执行**，恢复时不会重复跑副作用
     # （见 graph/ask_user.py 的模块 docstring）。
+    #
+    # 任务清单中间件也排在记忆中间件前面（见下面那条注释）——它同样靠
+    # wrap_model_call 追加系统提示词块，放记忆后面就会落到缓存断点之外。
     #
     # 重复调用中间件排在最后：它只在工具调用的路径上插一刀（拦截同一个 tool
     # 用同一组参数反复失败），不碰提示词、不碰模型，跟别人的顺序无关。
@@ -136,6 +154,21 @@ graph = create_deep_agent(
         build_skills_middleware(backend),
         # 问用户：模型遇到需要拍板的地方时调 ask_user，图挂起等回答
         AskUserMiddleware(),
+        # 任务清单：模型用 write_todos 规划长任务、跟踪进度。
+        #
+        # **deepagents 0.7.28 不默认带它**——框架只有 openai-codex 那一个
+        # harness profile 会自己加 TodoListMiddleware（见
+        # deepagents/profiles/harness/_openai_codex.py），本项目的模型命不中，
+        # 所以必须显式挂。
+        #
+        # **位置必须在记忆中间件前面**：它靠 wrap_model_call 往系统提示词里追加
+        # 一段说明。中间件列表里越靠前越外层，越靠后追加的块越靠后——记忆块要
+        # 留在缓存断点上（MemoryMiddleware 往它当时看到的最后一块加
+        # cache_control）。放它后面，清单块就落到断点之外、每轮不进缓存了。
+        #
+        # 它**不进** core 栈的固定槽位（不像 skill 中间件那样被 deepagents
+        # 接管），所以这里列表里的位置就是它的最终位置。
+        build_todo_middleware(),
         build_memory_middleware(),
         RepeatedCallMiddleware(),
         # 验收闭环：见上面的 rubric 说明。挂在最后（after_agent 钩子，

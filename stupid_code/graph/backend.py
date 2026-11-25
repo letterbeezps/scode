@@ -52,6 +52,19 @@ deepagents 会把三类东西写进 backend：
 变成「存了但读不到」。
 """
 
+EXECUTE_TIMEOUT_SECONDS = 600
+"""shell 命令的默认超时（秒）。
+
+deepagents 的 `LocalShellBackend` 默认只给 **120 秒**
+（`deepagents/backends/local_shell.py` 的 `DEFAULT_EXECUTE_TIMEOUT`），
+本项目没覆盖它——于是 `pnpm build` / `uv sync` / `pytest` 这类命令两分钟就被杀，
+agent 拿到一个「没有线索的 tool error」，长任务在这里断掉。
+
+这个值是**默认值**，模型可以在 `execute` 的 `timeout` 参数里单独覆盖
+（上限 3600 秒，见 `FilesystemMiddleware` 的 `max_execute_timeout`）。
+抬到 600 秒是兜底：模型没意识到要传 timeout 时，常见构建也够跑完。
+"""
+
 
 class _WorkspaceCwdMixin:
     """让 backend 的根目录跟着「当前运行的工作空间」走。
@@ -135,12 +148,16 @@ def build_backend() -> CompositeBackend:
       全文。**这是工作空间之外的另一条路径**，同样只覆盖这一个目录。
     - `artifacts_root`：deepagents 自己往 backend 里写产物时用的根路径，
       见 `ARTIFACTS_ROOT`。
+    - `timeout`：shell 命令的默认超时，见 `EXECUTE_TIMEOUT_SECONDS`。
     """
     return CompositeBackend(
         default=WorkspaceShellBackend(
             root_dir=default_workspace(),
             virtual_mode=True,
             inherit_env=True,
+            # 默认 120 秒太短，长构建/长测试会在这里被杀——见
+            # EXECUTE_TIMEOUT_SECONDS 的说明
+            timeout=EXECUTE_TIMEOUT_SECONDS,
         ),
         routes={
             USER_MEMORY_ROUTE: FilesystemBackend(

@@ -7,18 +7,44 @@
 被压缩的旧消息落到工作空间的 `.scode/conversation_history/`，agent 可以
 `read_file` 读回来。
 
+## 摘要里带任务清单
+
+长任务会压缩好几次。框架那份 `write_todos` 的工具返回是**一条消息**——第一次
+压缩后它就折进摘要，模型再也看不见自己规划过什么、做到哪一步，只知道
+「聊过些别的」。
+
+所以压缩时把**当前清单**拼到摘要文本末尾。清单的唯一权威副本是图状态的
+`state["todos"]`（框架的压缩只重写 `messages`，不碰它），从那里取，每次都是
+最新的。
+
+**为什么不放系统提示词**：清单是「这次任务」的进度，属于任务的历史，不该占
+常驻提示词；而且清单每次 `write_todos` 都变，放系统提示词里等于每轮都在破坏
+prompt 缓存前缀，放摘要里则「几次压缩才动一次」。
+
+**为什么不从消息里解析清单**：`write_todos` 的工具返回只在**第一次**压缩前存在
+于消息里，第一次压缩后就没了——长任务恰恰会压缩好几次。
+
 细节见 AGENTS.md 第 14 条、`docs/backend/backend.md` §3.11。
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
+from langchain.agents.middleware.types import (
+    ExtendedModelResponse,
+    ModelRequest,
+    ModelResponse,
+)
+from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AnyMessage, HumanMessage, get_buffer_string
+from langchain_core.messages import AnyMessage, HumanMessage, ToolMessage, get_buffer_string
 from langchain_core.runnables import Runnable, RunnableConfig
+from langgraph.types import Command
 
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.summarization import (
@@ -34,6 +60,63 @@ logger = logging.getLogger(__name__)
 
 COMPACTION_COMMAND = "/compaction"
 """前端 `/` 菜单里的命令文本。与前端 web/src/lib/commands.ts 保持一致。"""
+
+
+CURRENT_TODOS: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+    "scode_current_todos",
+    default=None,
+)
+"""这一轮压缩时图状态里的任务清单。
+
+框架的压缩中间件只把「要总结哪些消息」交给摘要器，**摘要器拿不到图状态**——
+`state["todos"]` 是清单的唯一权威副本，而框架的压缩不碰它（只重写 `messages`）。
+所以这里用一个 contextvar 把清单从中间件入口传到摘要器。
+
+**为什么用 contextvar 而不是实例属性**：同一个中间件实例被所有会话并发使用
+（一个图服务所有 thread），实例属性会串——A 会话的清单会漏进 B 会话的摘要。
+
+**为什么不从消息里解析清单**：`write_todos` 的工具返回（`ToolMessage("Updated
+todo list to [...]")`）只在**第一次**压缩前存在于消息里；第一次压缩后它就进了
+摘要，第二次压缩再也找不到——而长任务恰恰会压缩好几次。
+"""
+
+TODO_SECTION_TITLE = "## 当前任务清单"
+"""摘要里清单小节的标题。"""
+
+_TODO_STATUS_LABELS = {
+    "pending": "待办",
+    "in_progress": "进行中",
+    "completed": "已完成",
+}
+"""`write_todos` 的三种状态 → 摘要里显示的中文标签。"""
+
+
+def _todos_of(state: Any) -> list[dict[str, Any]] | None:
+    """从图状态里取任务清单。取不到就返回 None（摘要里不写这一节）。"""
+    if isinstance(state, dict):
+        todos = state.get("todos")
+    else:
+        todos = getattr(state, "todos", None)
+    if not isinstance(todos, list):
+        return None
+    return [item for item in todos if isinstance(item, dict)]
+
+
+def _todos_section(todos: list[dict[str, Any]] | None) -> str:
+    """把清单渲染成摘要末尾的一节。没有可用条目就返回空串。"""
+    if not todos:
+        return ""
+    lines: list[str] = []
+    for item in todos:
+        content = str(item.get("content", "")).strip()
+        if not content:
+            continue
+        status = str(item.get("status", "")).strip()
+        label = _TODO_STATUS_LABELS.get(status, status or "待办")
+        lines.append(f"- [{label}] {content}")
+    if not lines:
+        return ""
+    return f"\n\n{TODO_SECTION_TITLE}\n" + "\n".join(lines)
 
 
 def _framework_summary_name() -> str:
@@ -116,6 +199,15 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
         """这一轮该用哪个模型写摘要——用户选中的那个。"""
         return resolve_selected_model(self._model)
 
+    def _finalize(self, summary: str) -> str:
+        """把当前任务清单拼到摘要末尾。
+
+        **确定性地拼，不交给摘要模型**：模型自由发挥就可能漏条目——清单是进度
+        账本，漏一条等于那条活儿人间蒸发。清单内容来自 `CURRENT_TODOS`
+        （图状态 `state["todos"]`，压缩不碰它），没有清单时原样返回。
+        """
+        return summary + _todos_section(CURRENT_TODOS.get())
+
     def invoke(
         self,
         input: list[AnyMessage],
@@ -125,12 +217,12 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
         """同步写摘要。"""
         model = self._resolve()
         try:
-            return model.invoke(self._render_prompt(input)).text.strip()
+            return self._finalize(model.invoke(self._render_prompt(input)).text.strip())
         except ContextOverflowError:
             # 切到的模型上下文窗口比建图时那个小 → 摘要提示词超预算。
             # 只留较近的一半再试一次（完整历史已经落到 conversation_history 文件里）
             half = input[len(input) // 2 :]
-            return model.invoke(self._render_prompt(half)).text.strip()
+            return self._finalize(model.invoke(self._render_prompt(half)).text.strip())
 
     async def ainvoke(
         self,
@@ -142,22 +234,24 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
         model = self._resolve()
         try:
             response = await model.ainvoke(self._render_prompt(input))
-            return response.text.strip()
+            return self._finalize(response.text.strip())
         except ContextOverflowError:
             half = input[len(input) // 2 :]
             response = await model.ainvoke(self._render_prompt(half))
-            return response.text.strip()
+            return self._finalize(response.text.strip())
 
 
 class CompactionMiddleware(SummarizationMiddleware):
     """deepagents 摘要中间件的子类：加「手动压缩」和「摘要用当前模型」。
 
     继承自带那一份的全部 machinery（切分、落盘、summary event、上下文超限兜底），
-    只改两个点：
+    只改三个点：
 
     - `.name` 报成框架自带那一份的公开别名——**顶掉** `create_deep_agent()`
       自带的那一份，而不是多出一份（别名的取法见 `_framework_summary_name`）
     - `_should_summarize()`：用户这轮发了 `/compaction` 就强制压缩
+    - `wrap_model_call` / `awrap_model_call`：把当前清单放进 `CURRENT_TODOS`，
+      摘要器据此把清单拼进摘要（见模块 docstring）
     """
 
     @property
@@ -177,6 +271,30 @@ class CompactionMiddleware(SummarizationMiddleware):
         """
         return _FRAMEWORK_SUMMARY_NAME
 
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse | ExtendedModelResponse:
+        """同步路径：压缩期间把当前清单放进 contextvar。"""
+        token = CURRENT_TODOS.set(_todos_of(request.state))
+        try:
+            return super().wrap_model_call(request, handler)
+        finally:
+            CURRENT_TODOS.reset(token)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse | ExtendedModelResponse:
+        """异步路径：压缩期间把当前清单放进 contextvar。"""
+        token = CURRENT_TODOS.set(_todos_of(request.state))
+        try:
+            return await super().awrap_model_call(request, handler)
+        finally:
+            CURRENT_TODOS.reset(token)
+
     def _should_summarize(self, messages: list[AnyMessage], total_tokens: int) -> bool:
         """要不要压缩。
 
@@ -186,6 +304,48 @@ class CompactionMiddleware(SummarizationMiddleware):
         if is_compaction_request(messages):
             return True
         return super()._should_summarize(messages, total_tokens)
+
+
+class _TodoAwareCompactionToolMiddleware(SummarizationToolMiddleware):
+    """`compact_conversation` 工具：执行期间把当前清单放进 contextvar。
+
+    工具触发的压缩**不走** `CompactionMiddleware.wrap_model_call`——它自己在
+    工具执行里调摘要器。所以清单得在这儿单独放一次，否则手动压缩出来的摘要里
+    没有清单（自动压缩有、手动没有，是最难查的那种不一致）。
+
+    `.name` 报成框架那份的公开别名（**问框架要**，不写死字面量）：deepagents 按
+    `.name` 合并中间件，名字撞上就原地替换、不撞就多挂一份——多挂一份就多一个
+    同名的 `compact_conversation` 工具，模型的工具 schema 里会出现重名项。
+    """
+
+    @property
+    def name(self) -> str:
+        """报成框架自带那一份的名字。"""
+        return SummarizationToolMiddleware.__name__
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        """同步路径：工具执行期间把当前清单放进 contextvar。"""
+        token = CURRENT_TODOS.set(_todos_of(request.state))
+        try:
+            return handler(request)
+        finally:
+            CURRENT_TODOS.reset(token)
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        """异步路径：工具执行期间把当前清单放进 contextvar。"""
+        token = CURRENT_TODOS.set(_todos_of(request.state))
+        try:
+            return await handler(request)
+        finally:
+            CURRENT_TODOS.reset(token)
 
 
 def build_compaction_middleware(
@@ -221,5 +381,9 @@ def build_compaction_tool_middleware(
 
     `system_prompt=None`：不在系统提示词里加「记得调用压缩工具」的话术。
     工具本身在工具列表里，模型看得见；要不要提前压缩由它自己判断。
+
+    返回的是 `_TodoAwareCompactionToolMiddleware`——工具触发的压缩是**另一条
+    入口**（不走 `wrap_model_call`），要单独把当前清单放进 contextvar，否则
+    手动压缩出来的摘要里没有清单。
     """
-    return SummarizationToolMiddleware(compaction, system_prompt=None)
+    return _TodoAwareCompactionToolMiddleware(compaction, system_prompt=None)
