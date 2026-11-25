@@ -49,6 +49,8 @@
 | 23 | 问用户（ask_user 中间件） | §3.21 |
 | 24 | 任务清单（write_todos） | §3.22 |
 | 25 | execute 默认超时 600 秒 | §3.23 |
+| 26 | 验收标准进主 agent 上下文 | §3.24 |
+| 27 | `/goal` 四段式流程 | §3.25 |
 | Security | 安全姿态总表 | §5 |
 | Security | 每条姿态的理由 | §5.1 |
 | Security | 已知缺口（都是「已知的边界」） | §6 |
@@ -85,7 +87,8 @@
 | 任务参数（`context_schema`） | `stupid_code/graph/run_context.py` + `graph/agent.py` | §3.17 |
 | 思考与流式档位 | `stupid_code/config/model.py` + 前端 `events.ts` | §3.18 |
 | 子 agent 会话 transcript | `stupid_code/graph/subagent_trace.py` + 前端 `SubagentSessionPanel.tsx` | §3.19 |
-| 验收闭环（rubric） | `graph/agent.py` 的 `RubricMiddleware`（deepagents 自带）+ 前端 `RubricPicker.tsx` | §3.20 |
+| 验收闭环（rubric） | `graph/agent.py` 的 `RubricMiddleware`（deepagents 自带）+ `/goal` 流程（§3.25） | §3.20 |
+| `/goal` 目标模式（起草 → 审阅 → 干活 → 打分返工） | `graph/goal_flow.py` + `graph/goal_scout.py` + 前端 `GoalReviewCard.tsx` | §3.25 |
 
 ### 1.3 前端完成度
 
@@ -171,6 +174,9 @@ stupid-code/
 │   │   ├── repeated_calls.py   # 拦截同参数反复失败的调用
 │   │   ├── ask_user.py         # 问用户（ask_user 工具 + 中断）
 │   │   ├── todo.py             # 任务清单（write_todos）+ .scode/todos.json 镜像
+│   │   ├── goal.py             # 目标与验收标准：命令字面量、载荷、上下文注入
+│   │   ├── goal_scout.py       # 只读侦察 agent（起草验收标准用）
+│   │   ├── goal_flow.py        # /goal 流程：起草 + 审阅两个 before_agent 中间件
 │   │   ├── mcp.py              # MCP 工具加载 + 长会话
 │   │   └── persistence.py      # SQLite 工厂：checkpoint/store → ../data/langgraph.db
 │   ├── config/
@@ -2470,21 +2476,22 @@ interleaved_thinking = true
 
 ### 3.20 验收闭环（RubricMiddleware，beta API）
 
-**是什么**：deepagents 自带的自我验收中间件。run 的 **input** 带 `rubric` 键（描述「什么算干完」）
+**是什么**：deepagents 自带的自我验收中间件。图状态里有 `rubric`（描述「什么算干完」）
 时激活——agent 每次要收尾（模型不再调工具）时，由一个**独立的 grader 子 agent**（内部
 `create_agent` + `response_format=GraderResponse` 结构化输出）按 rubric 逐条验收本次 transcript，
 `needs_revision` 就把 gap 清单作为 `HumanMessage` 注入并 `jump_to="model"` 返工，最多
 `max_iterations`（本项目配 3）轮；`satisfied` / 超限 / `failed` / `grader_error` 则正常结束，
-最后一次回答原样返回。**input 不带 rubric 时两个钩子都直接返回，等于不存在**——所以可以
+最后一次回答原样返回。**没有 rubric 时两个钩子都直接返回，等于不存在**——所以可以
 无条件挂载、按需激活。
 
 **关键取舍**：
 
 - **走 input 而不是 context**：rubric 是框架的公开 state key（`RubricState.rubric`），**按
   thread 粘滞**。与 workspace / skills 那类「每次 run 都随请求走」的任务参数是两套通道。
-- **前端语义「UI 所见即所是」**（`web/src/api/run.ts`）：非空 = 设置/换尺子，空串 =
-  显式清除（`rubric: null`）。**清除必须显式传 null**——省略这个键只表示「这次不改」，
-  state 里的旧值会继续生效。
+- **唯一的写者是 `/goal` 流程**（§3.25）：审阅通过时由 `graph/goal_flow.py` 写进图状态。
+  **前端不再随 run 送 `rubric` 键**——框架那套「非空=设置、null=清除、省略=不碰」的
+  input 语义依然成立（实测：不带这个键 → 状态里的 rubric 原样保留；带 `rubric: null`
+  → 被清成 None），但本项目里前端**只用得上「省略」这一种**。
 - **grader 模型建图时固定**：`ChatModelSwitchMiddleware` 只换主 agent 的 `request.model`，
   管不到 grader 子 agent——给它 `default_model`，运行期切模型不影响它。
 - **换 rubric = 新的验收轮**：框架检测到字符串变了会重置迭代预算并重新分解 criterion
@@ -2674,6 +2681,231 @@ blockbuster，事件循环里直接写文件会抛 BlockingError，整个 run �
 **排查长任务失败时的顺序**：先看是不是 shell 命令超时（tool error 里有没有超时
 字样、命令本身是不是构建/装包/跑测试），再看上下文窗口、最后看模型侧的报错。
 
+### 3.24 验收标准进主 agent 的上下文
+
+**是什么**：`graph/goal.py` 的 `GoalContextMiddleware`——把图状态里的 `rubric`
+（验收标准，由 `/goal` 流程写入，见 §3.25）追加一块到**主 agent 的系统提示词**。
+
+**要解决什么**：框架的 `RubricMiddleware`（§3.20）负责**打分**——agent 要收尾时，
+由独立的 grader 子 agent 按 rubric 逐条验收，不通过就返工。但框架那份**只把 rubric
+喂给 grader**，主 agent 在干活的时候**看不到验收标准**。
+
+结果是：agent 凭自己的理解干完活，grader 再拿用户的标准逐条挑毛病。**同一件事两套
+口径**——提示词说「建议」，评分按「判据」，agent 觉得被冤枉是必然的。
+
+**框架没提供入口**：它的两个钩子（`before_agent` 重置簿记、`after_agent` 评审加跳转）
+**都不碰提示词**。所以「把 rubric 送进主 agent 上下文」只能自己写中间件。
+
+**两个中间件是互补的，不是重复**：
+
+| | `GoalContextMiddleware`（本项目） | `RubricMiddleware`（框架） |
+|---|---|---|
+| 干什么 | 让 agent **知道**要满足什么 | 判断**满不满足** |
+| 在哪生效 | 主 agent 的系统提示词 | 独立的 grader 子 agent |
+| 缺了会怎样 | agent 瞎干，最后被 grader 打回 | 没人打分 |
+
+**rubric 从哪读**：`state["rubric"]`——框架的**公开 state key**，按 thread 粘滞。
+**唯一的写者是 `/goal` 流程**（§3.25）：审阅通过时由 `graph/goal_flow.py` 写进
+图状态。本中间件**只读不写**：它只负责把标准读出来送进上下文。
+
+**踩过的坑**：
+
+- **`rubric` 键能进图状态，依赖的是 `RubricMiddleware.state_schema`**。框架的
+  `RubricState` 声明了 `rubric: NotRequired[str]`，`create_agent` 把所有中间件的
+  `state_schema` 合并进图状态（`langchain/agents/factory.py:1232`）。**没挂
+  `RubricMiddleware` 的图里，`state` 里就没有 `rubric` 这个键**，goal 中间件读到
+  `None`，等于不存在。实测：同一个探针中间件，挂上 `RubricMiddleware` 时读到
+  `'1. 所有公开函数有类型注解'`，不挂时读到 `None`。**两个必须都挂**（scode 真实图
+  两个都挂了）。
+- **追加而不是覆盖**：保留 `system_message.content_blocks` 里已有的块，在后面追加一块。
+  重写整个系统提示词会打掉别的中间件（记忆、任务清单、技能）已经追加的块。
+
+**位置**：排在**记忆中间件前面**——跟任务清单中间件同一个理由：它靠 `wrap_model_call`
+追加提示词块，放记忆后面就落到 prompt-caching 断点之外、每轮不进缓存。
+
+**已验证的事实**（真实图 + 真实模型 MiniMax-M3，抓 `ChatAnthropic` 的入参）：
+
+系统提示词的块序（`content_blocks`）：
+
+```
+[0] 作者提示词
+[1] Shell paths vs. virtual paths
+[2] 当前工作空间
+[3] 需要用户拍板时
+[4] ## 任务清单
+[5] ## 验收标准      ← 本中间件追加的
+[6] ## 长期记忆      ← cache_control 在这块
+[7] ## 技能库        ← cache_control 也在这块
+```
+
+验收标准块紧邻记忆块，**在缓存断点之内** ✅。
+
+**没有 rubric 时零开销**：不追加任何块，原样返回请求（实测返回的是**同一个对象**）。
+
+### 3.25 `/goal` 四段式流程
+
+**是什么**：用户发一条 `/goal <目标>`，agent 自己起草验收标准 → 人审阅 → 主 agent
+照标准干活 → 独立 grader 按标准打分，不通过打回返工。
+
+```
+/goal <目标>
+ │
+ ├─ ① 起草：只读侦察 agent（只读仓库，不许动手实现）
+ │      产出 { objective, criteria }，写进图状态
+ │
+ ├─ ② 审阅：图挂起，前端弹卡片——接受 / 改 / 打回重写
+ │      通过后写 rubric（框架的公开 state key）
+ │
+ ├─ ③ 执行：主 agent 带着目标 + 验收标准干活
+ │      （验收标准经 GoalContextMiddleware 进主 agent 的上下文）
+ │
+ └─ ④ 打分：框架的 RubricMiddleware 按标准逐条验收，不通过打回返工
+```
+
+①② 是 `graph/goal_flow.py` 的职责；③④ 是框架提供的（§3.24 补上了主 agent 那一段）。
+
+**涉及的文件**
+
+| 文件 | 角色 |
+|---|---|
+| `graph/goal_flow.py` | `GoalDraftMiddleware`（①）+ `GoalReviewMiddleware`（②） |
+| `graph/goal_scout.py` | 只读侦察 agent（①的工具与提示词） |
+| `graph/goal.py` | 命令字面量、载荷形状、上下文注入（§3.24） |
+| `web/src/components/chat/GoalReviewCard.tsx` | 审阅卡片 |
+
+#### 为什么起草和审阅要拆成两个中间件
+
+框架把每个中间件的 `before_agent` 都做成**独立的图节点**
+（`langchain/agents/factory.py` 里 `f"{m.name}.before_agent"`），前一个节点的返回值
+会先写进图状态，后一个节点才拿得到。
+
+于是：起草节点把草稿写进状态 → 审阅节点读得到 → 审阅节点挂起时草稿已经落在
+checkpoint 里，**恢复时不用重新起草**。
+
+合成一个节点的话，挂起时那个节点的返回值根本没写进状态（`interrupt()` 直接抛
+`GraphInterrupt`，节点没有返回值），恢复时节点从头重跑，只能重新起草一遍——
+**用户审的是第一版，最后定稿的却是第二版**。
+
+**顺序**：起草 → 审阅，且两者都排在框架的 `RubricMiddleware` 前面——审阅节点写完
+rubric 之后框架那个 `before_agent` 才跑，它要看到新 rubric 才会重置评分簿记
+（`_reset_for_new_rubric`）。真实图的节点链：
+
+```
+__start__ → PatchToolCalls → Workspace → PermissionLevel
+           → GoalDraft → GoalReview → WorkspaceMemory
+           → Rubric → Skills → model
+```
+
+#### 打回重写：一个节点里多次 `interrupt()`
+
+框架支持一个节点里调多次 `interrupt()`，**按调用顺序匹配恢复值**。于是审阅节点内部
+是个循环：
+
+```python
+while True:
+    answer = interrupt(payload)      # 第 1 次：把草稿给用户看
+    if 不是打回: break
+    draft = 重新起草(反馈)
+    # 循环回上面：第 2 次 interrupt 把新草稿给用户看
+```
+
+**恢复时节点从头重跑，循环会把上一次的恢复值重放一遍**：第一次 `interrupt()` 拿到
+上次的「打回」，重新起草，第二次 `interrupt()` 拿到这次的「接受」。
+
+**踩过的坑**：
+
+- **重放会多起草一次**。恢复时的重放会把「打回 → 重新起草」再跑一遍，同一份反馈
+  起草两次（一次模型调用 + 几次读文件）。用**实例级缓存按 (目标, 反馈) 复用**解决，
+  顺带让重放时起草出的版本跟用户当时看到的那版一致。
+- **接受/修改时前端必须回传 `criteria`**。重放会重新起草，后端那版可能跟用户看到的
+  不一样——不回传就等于「用户审的是 A，最后定稿的是 B」。
+- **轮数上限要在两处一致**。后端 `MAX_REDRAFT_ROUNDS = 3`，前端按载荷里的
+  `max_rounds` 在最后一轮禁用「打回重写」；后端再多一层兜底：轮数用尽就**不设
+  rubric**（用户已经明确否掉那版标准，硬按其中一版往下走等于替他做决定），这轮按
+  「没有验收标准」继续干活。
+- **普通消息不能触发**。`/goal` 只看**最近一条**用户消息；`/goal` 后面没跟内容
+  （空目标）也当普通消息处理——起草 agent 没法凭空猜出目标该是什么。
+
+#### 侦察 agent（只读）
+
+`graph/goal_scout.py`。用 `create_agent`（不是 `create_deep_agent`）——深 agent 那套
+带子 agent、任务清单、记忆、压缩，对「读几个文件起草几条标准」太重。
+
+**工具白名单**：`FilesystemMiddleware(tools=["ls", "read_file", "glob", "grep"])`——
+**写工具根本不注册**，模型看不到就不会调（比「调了被拒」少一轮往返）。
+
+**没有 shell**：backend 用 `build_restricted_backend()`（真实磁盘 + 无 shell）。
+框架在 backend 支持命令执行时拒绝 `permissions`（`NotImplementedError`），而
+`permissions` 才是「写被拒」的真正执行者——所以只读 agent 必须用无 shell backend。
+
+**输出**：结构化输出 `{ objective, criteria[] }`，落在返回值的 `structured_response`
+上（`create_agent` 的约定）。
+
+#### 状态键
+
+| 键 | 谁写 | 谁读 | 说明 |
+|---|---|---|---|
+| `scode_goal_draft` | 起草节点 | 审阅节点 | `{goal, objective, criteria}` |
+| `scode_goal_reviewed` | 审阅节点 | 两个节点 | 已经审过就别再挂起 |
+| `scode_goal_rounds` | 审阅节点 | — | 打回了几轮 |
+| `rubric` | 审阅节点 | 框架 grader + `GoalContextMiddleware` | 最终的验收标准 |
+
+前三个是**公开 state key**（不是 `PrivateStateAttr`），前端能从 `/threads/{id}/state`
+读到最后一条消息里 `scode_goal_draft` 是什么。
+
+**rubric 的粘滞**：标准写进图状态就**按 thread 一直在**——前端**不再随 run 送
+`rubric` 键**（见 §3.24 ⑤），后续每一条消息都会带着它跑，交付前逐条核验。
+
+**为什么前端不能送这个键**（实测，LangGraph 的 input 语义）：
+
+| input 里 | 状态里的 rubric |
+|---|---|
+| 不带 `rubric` 键 | **原样保留** ✅ |
+| 带 `rubric: null` | **被清成 None** ❌ |
+
+前端曾经按「非空=设置、空串=清除」的语义每次都送 `rubric`（空值送 `null`）——
+那等于每条消息都把验收关一次，用户刚点完头、下一轮就没验收了。现在前端**省略
+这个键**，「不碰」和「清除」不再是一回事。
+
+#### 中断载荷与恢复载荷
+
+中断（前端从 `__interrupt__` 里读）：
+
+```json
+{"type": "goal_review", "goal": "...", "objective": "...",
+ "criteria": ["..."], "round": 1, "max_rounds": 3, "feedback": ""}
+```
+
+恢复（前端从 `command.resume` 发）：
+
+```json
+{"type": "goal_review", "action": "accept", "criteria": ["..."]}
+{"type": "goal_review", "action": "edit",   "criteria": ["..."]}
+{"type": "goal_review", "action": "reject", "feedback": "..."}
+```
+
+**这是第三套恢复载荷**（另两套是 HITL 的 `decisions` 和 ask_user 的 `answers`），
+靠 `type` 区分。
+
+#### 已验证的事实
+
+真实后端 + 真实模型 MiniMax-M3，`/goal 给 src/calc.py 加上 divide 函数（整数除法，
+除零抛 ValueError），并给它写测试`：
+
+- 侦察 agent 读完仓库起草出 **5 条**可核验的标准（点名了具体函数、具体行为、具体
+  测试文件），第 2 轮（打回反馈「没提除零行为和测试」）重写后仍然具体。
+- 定稿后主 agent 写出 `divide`（整数除法 + `ValueError("除数不能为零")`）和
+  `tests/test_calc.py`（5 个用例）+ `conftest.py`，`pytest` 实跑 **5 passed**。
+- grader 按那 5 条验收，`_rubric_status = satisfied`。
+- **标准互相矛盾时 grader 会明说**：`result = failed`，explanation 是
+  「The rubric is internally contradictory: criterion 2 requires `divide(7, 0)` to
+  not raise and return None, while criterion 3 requires the same call to raise
+  ValueError」——证明 grader 确实在逐条读我们写的标准，不是走过场。
+- **跨轮次粘滞**：定稿后再发两条普通消息（input 不带 rubric 键），rubric 一直
+  在图状态里，grader 每轮都跑了（`_rubric_status = satisfied`）。
+  唯一一次没打分的轮次是 **agent 自己调了 `ask_user` 挂起等人回答**——那一轮
+  agent 还没干完活，不该验收。
+
 ## 4. 关键机制速查
 
 ### 4.1 图的构建（`graph/agent.py`）
@@ -2691,8 +2923,10 @@ graph = create_deep_agent(
     model=default_model,
     system_prompt=SYSTEM_PROMPT,
     subagents=[
-        apply_model_switch_policy(
-            apply_subagent_policies(spec, default_interrupt_on=interrupt_on)
+        apply_goal_flow_policy(
+            apply_model_switch_policy(
+                apply_subagent_policies(spec, default_interrupt_on=interrupt_on)
+            )
         )
         for spec in load_subagents()
     ],
@@ -2718,6 +2952,11 @@ graph = create_deep_agent(
         AskUserMiddleware(),
         # 任务清单：必须在记忆中间件前面（见 §3.22）
         build_todo_middleware(),
+        # 验收标准进主 agent 上下文：同样在记忆中间件前面（见 §3.24）
+        build_goal_middleware(),
+        # /goal 四段式：起草 → 审阅（两个 before_agent 节点，顺序不能换，
+        # 也必须排在 rubric 前面——见 §3.25）
+        *build_goal_flow_middlewares(default_model),
         build_memory_middleware(),
         RepeatedCallMiddleware(),
         # 验收闭环（after_agent 钩子，位置不敏感）——见 §3.20

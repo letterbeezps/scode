@@ -16,6 +16,8 @@ import type {
   ApprovalRequest,
   AskUserAnswers,
   AskUserRequest,
+  GoalReviewDecision,
+  GoalReviewRequest,
   RunOptions,
   SubagentSession,
   Todo,
@@ -48,6 +50,8 @@ export interface RunHandlers {
   onInterrupt?: (requests: ApprovalRequest[]) => void
   /** 图挂起等用户回答问题（后端 ask_user 中间件） */
   onAskUser?: (request: AskUserRequest) => void
+  /** 图挂起等人审阅验收标准（后端 /goal 流程） */
+  onGoalReview?: (request: GoalReviewRequest) => void
   /**
    * SSE 网络层断开（不是后端发来的 error 事件）。
    *
@@ -86,19 +90,19 @@ export function streamRun(
   const body = JSON.stringify({
     assistant_id: ASSISTANT_ID,
     /*
-     * rubric（验收标准）走 **input** 而不是上面的 context：它是后端
-     * RubricMiddleware 的公开 state key（按 thread 粘滞）。语义固定为
-     * 「UI 所见即所是」：
-     * - 非空：设置/换尺子。agent 每次收尾时由独立 grader 按 rubric 逐条
-     *   验收本次工作，不通过自动返工（最多 3 轮）才交付。
-     * - 空串：**显式清除**（传 rubric: null）。不能省略这个键——省略只
-     *   表示「这次不改」，state 里的旧 rubric 会继续生效，用户会以为
-     *   关了其实还在验。
-     * 重复传相同字符串无害：后端把它当新的一轮验收（迭代预算重置）。
+     * input 里**只有消息**，没有 rubric（验收标准）。
+     *
+     * rubric 是后端 `RubricMiddleware` 的公开 state key，**按 thread 粘滞**，
+     * 唯一的写者是 `/goal` 流程（后端 `graph/goal_flow.py` 审阅通过时写进
+     * 图状态）。
+     *
+     * **前端绝对不能送这个键**：送 `null` 等于显式清除（实测：input 带
+     * `rubric: null` → 状态里的 rubric 变成 None），用户刚点完头、下一条
+     * 消息就把验收关了。**省略它**才是「不碰」——状态里的旧值原样保留
+     * （实测：input 不带这个键 → rubric 保持不变）。
      */
     input: {
       messages: [{ role: 'user', content: message }],
-      rubric: options.rubric.trim() || null,
     },
     // updates 给工具调用和最终结果，messages 给实时文本和思考（见 STREAM_MODES）
     stream_mode: [...STREAM_MODES],
@@ -200,8 +204,7 @@ export function resumeRun(
  * `answers` 那一层找不到就退回「整个 dict 就是答案表」，再找不到就当没答。
  *
  * **任务参数照样要原样带回去**：工作空间、档位、模型、skill 都一样。
- */
-export function resumeAskUser(
+ */export function resumeAskUser(
   threadId: string,
   answers: AskUserAnswers,
   options: RunOptions,
@@ -218,6 +221,51 @@ export function resumeAskUser(
       resume: {
         type: 'ask_user',
         answers,
+      },
+    },
+    stream_mode: [...STREAM_MODES],
+    on_disconnect: 'continue',
+    context: {
+      [WORKSPACE_KEY]: options.workspace,
+      [PERMISSIONS_KEY]: options.permissions,
+      [MODEL_KEY]: options.model,
+      [SKILLS_KEY]: options.skills,
+    },
+  })
+
+  return runStream(threadId, body, handlers)
+}
+
+/**
+ * 恢复一次挂起的运行：把用户对验收标准的审阅结果送回去。
+ *
+ * 第三套恢复载荷（另两套是审批的 `decisions` 和提问的 `answers`）：
+ *
+ * - 审阅：`{"type": "goal_review", "action": "accept" | "edit" | "reject", ...}`
+ * - 接受/修改要带 `criteria`：**用户点头的就是这几条**。后端恢复时会把上
+ *   一次的恢复值重放一遍（等于又起草了一次），不回传的话最后定稿的可能
+ *   是用户没看过的那一版。
+ * - 打回要带 `feedback`：后端拿它重新起草一版，再挂起等你看第二版。
+ *
+ * **任务参数照样要原样带回去**：工作空间、档位、模型、skill 都一样。
+ */
+export function resumeGoalReview(
+  threadId: string,
+  decision: GoalReviewDecision,
+  options: RunOptions,
+  handlers: RunHandlers,
+): () => void {
+  if (isMockMode) {
+    handlers.onEnd()
+    return () => {}
+  }
+
+  const body = JSON.stringify({
+    assistant_id: ASSISTANT_ID,
+    command: {
+      resume: {
+        type: 'goal_review',
+        ...decision,
       },
     },
     stream_mode: [...STREAM_MODES],
@@ -325,6 +373,9 @@ function consumeRunStream(
               break
             case 'ask_user':
               handlers.onAskUser?.(event.request)
+              break
+            case 'goal_review':
+              handlers.onGoalReview?.(event.request)
               break
             case 'error':
               handlers.onError(event.message)

@@ -111,7 +111,7 @@
 |---|---|---|
 | `write_todos` | 模型自己判断 | ❌ 不强制，无收尾检查 |
 | `ask_user`（§2.5 的 HITL 变体） | 模型在 `after_model` 里主动调 | ❌ 不强制，但调了就挂起，**必须等答案** |
-| `RubricMiddleware` | run 的 input 带 `rubric` 键时激活 | ✅ 强制：模型要收尾时 grader 子 agent 按 rubric 逐条验收，不通过就打回返工（最多 3 轮） |
+| `RubricMiddleware` | 图状态里有 `rubric` 时激活（唯一写者是 `/goal`） | ✅ 强制：模型要收尾时 grader 子 agent 按 rubric 逐条验收，不通过就打回返工（最多 3 轮） |
 
 **代码锚点**：`langchain/agents/middleware/todo.py:286`（护栏）、`stupid_code/graph/todo.py:75`（中文行为准则）、`stupid_code/graph/agent.py:61`（rubric 的建图配置）。
 
@@ -557,7 +557,7 @@ B 会话的摘要）。
 |---|---|---|
 | 管什么 | **过程**：有没有计划、计划跟不跟得上 | **结果**：做出来的东西符不符合验收标准 |
 | 谁执行 | 主 agent 自己 | 独立的 grader 子 agent |
-| 触发 | 模型自己决定 | run 的 input 带 `rubric` 键时激活 |
+| 触发 | 模型自己决定 | `/goal` 流程定稿后激活 |
 | 强制吗 | 不强制 | 强制：不通过就打回返工（最多 3 轮） |
 | 状态 | `todos` 键 | `_rubric_status` |
 
@@ -569,7 +569,40 @@ B 会话的摘要）。
 
 **追问预案**：
 - *"rubric 的 grader 用哪个模型？"* → **建图时固定**的 `default_model`。模型切换中间件只换主 agent 的 `request.model`，管不到 grader 子 agent。
-- *"rubric 走 input 还是 context？"* → 走 **input**（框架的公开 state key，按 thread 粘滞），不是 context。前端语义是「非空=设置/换尺子，null=清除」。
+- *"rubric 走 input 还是 context？"* → 走 **input**（框架的公开 state key，按 thread 粘滞），不是 context。前端不送这个键——写它的是 `/goal` 流程的后端节点。
+
+### 6.1 rubric 现在也进主 agent 的上下文
+
+**能直接说出口的答案**：框架的 `RubricMiddleware` **只把 rubric 喂给 grader 子 agent**——主 agent 在干活的时候**看不到验收标准**。
+
+结果是 agent 凭自己的理解干完活，grader 再拿用户的标准逐条挑毛病：**同一件事两套口径**。提示词说「建议」，评分按「判据」，agent 觉得被冤枉是必然的。
+
+框架那两个钩子（`before_agent` 重置簿记、`after_agent` 评审加跳转）**都不碰提示词**，所以框架没提供入口——本项目自己写了一个中间件（`stupid_code/graph/goal.py` 的 `GoalContextMiddleware`）补上这一段。
+
+**两个中间件是互补的，不是重复**：
+
+| | `GoalContextMiddleware`（本项目） | `RubricMiddleware`（框架） |
+|---|---|---|
+| 干什么 | 让 agent **知道**要满足什么 | 判断**满不满足** |
+| 在哪生效 | 主 agent 的系统提示词 | 独立的 grader 子 agent |
+| 缺了会怎样 | agent 瞎干，最后被 grader 打回 | 没人打分 |
+
+**实测**（真实图 + 真实模型，抓 `ChatAnthropic` 的入参）——系统提示词的块序：
+
+```
+[4] ## 任务清单
+[5] ## 验收标准      ← GoalContextMiddleware 追加的
+[6] ## 长期记忆      ← cache_control 在这块
+[7] ## 技能库        ← cache_control 也在这块
+```
+
+验收标准块在缓存断点之内 ✅。
+
+**一个隐式依赖**：`rubric` 键能进图状态，依赖的是 `RubricMiddleware.state_schema`——**没挂那个中间件的图里，state 里就没这个键**，goal 中间件读到 `None`。两个必须都挂（scode 真实图两个都挂了）。
+
+**rubric 的唯一来源是 `/goal`**：agent 自己起草、人审过后由**后端**写进 `state["rubric"]`（`stupid_code/graph/goal_flow.py`，机制见 `docs/backend/backend.md` §3.25）。前端不参与——不发送 `rubric` 键，也不手写标准。
+
+机制细节见 `docs/backend/backend.md` §3.24。
 
 ---
 
@@ -739,7 +772,7 @@ print(ev['summary_message']['content'])
 ### 「与 rubric 的关系」
 
 - 两者是替代关系吗？→ 不是。正交：plan-then-exec 管**过程**，rubric 管**结果**
-- rubric 强制吗？→ 强制。input 带 `rubric` 键时激活，grader 子 agent 不通过就打回返工（最多 3 轮）
+- rubric 强制吗？→ 强制。`/goal` 定稿后激活，grader 子 agent 不通过就打回返工（最多 3 轮）
 - grader 用哪个模型？→ 建图时固定的 `default_model`，模型切换管不到它
 
 ---

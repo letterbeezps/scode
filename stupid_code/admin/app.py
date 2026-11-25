@@ -13,6 +13,7 @@ app 必须是 Starlette 实例（FastAPI 也接受，本期不依赖 FastAPI）�
 toml 内部按 provider 分组只是为了避免重复写 key / base_url，接口层不暴露该结构。
 """
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from starlette.applications import Starlette
@@ -33,7 +34,7 @@ from stupid_code.graph.mcp import close_mcp_sessions
 
 
 @asynccontextmanager
-async def lifespan(app: Starlette):
+async def lifespan(app: Starlette) -> AsyncIterator[None]:
     """应用关停时把 MCP 长会话收掉。
 
     会话的 `async with` 在各自的 worker 任务里，必须由那个任务自己退出

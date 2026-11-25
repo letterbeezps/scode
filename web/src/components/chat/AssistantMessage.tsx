@@ -10,6 +10,7 @@ import { MarkdownContent } from './markdown/MarkdownContent'
 import { ToolCallCard } from './tools/ToolCallCard'
 import { ApprovalCard } from './ApprovalCard'
 import { AskUserCard } from './AskUserCard'
+import { GoalReviewCard } from './GoalReviewCard'
 import { ThinkingBlock } from './ThinkingBlock'
 import { CodeBlock } from './markdown/CodeBlock'
 
@@ -58,6 +59,16 @@ export function AssistantMessage({ message, streaming }: Props) {
             return (
               <AskUserCard
                 key={`askuser-${part.id}`}
+                id={part.id}
+                request={part.request}
+                status={part.status}
+              />
+            )
+          }
+          if (part.kind === 'goal_review') {
+            return (
+              <GoalReviewCard
+                key={`goalreview-${part.id}`}
                 id={part.id}
                 request={part.request}
                 status={part.status}

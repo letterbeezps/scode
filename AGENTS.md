@@ -56,7 +56,7 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 
 ## 硬约束
 
-动手前至少扫一遍这 25 条。每条末尾的 **→** 指向后端文档的对应小节（个别指向 README），细则在那里。
+动手前至少扫一遍这 27 条。每条末尾的 **→** 指向后端文档的对应小节（个别指向 README），细则在那里。
 
 1. **clone 后先装参考资料**：`.agents/` 和 `.claude/` 是 gitignore 的，跑
    `npx skills add langchain-ai/langchain-skills --skill '*' --yes`，否则编码 Agent 看不到它们。
@@ -193,6 +193,34 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
     `pnpm build` / `uv sync` / `pytest` 这类命令两分钟就被杀，agent 拿到一个没有线索的
     tool error，长任务在这里断掉。模型还能在 `execute` 的 `timeout` 参数里单独覆盖
     （上限 3600 秒，见 `FilesystemMiddleware` 的 `max_execute_timeout`）。*→ §3.23*
+26. **验收标准要进主 agent 的上下文**（`graph/goal.py` 的 `GoalContextMiddleware`）。
+    ① 框架的 `RubricMiddleware` **只把 rubric 喂给 grader 子 agent**，主 agent 干活时
+    **看不到验收标准**——等于拿错尺子量自己的活；框架那两个钩子（`before_agent` /
+    `after_agent`）**都不碰提示词**，所以只能自己写中间件。② rubric 从
+    `state["rubric"]` 读，**这个键能进图状态依赖 `RubricMiddleware.state_schema`**——
+    没挂那个中间件，state 里就没这个键，goal 中间件也读不到（两个必须都挂）。
+    ③ **排在记忆中间件前面**：它靠 `wrap_model_call` 追加提示词块，放后面就落到
+    prompt-caching 断点之外、每轮不进缓存。④ **没有 rubric 时零开销**（不追加任何块）。
+    ⑤ **rubric 只有 `/goal` 能写**：前端**不再随 run 送 `rubric` 键**——送了 `null`
+    等于**显式清除**（实测：input 带 `rubric: null` → 状态里的 rubric 被清成 None），
+    用户刚点完头、下一条消息就把验收关了。**省略这个键才是「不碰」**（实测：input
+    不带它 → 状态里的值原样保留）。标准由 `/goal` 流程写进图状态，按 thread 粘滞。*→ §3.24*
+27. **`/goal` 流程拆成两个 `before_agent` 中间件**（`graph/goal_flow.py`）：
+    `GoalDraftMiddleware`（只读侦察 agent 起草）+ `GoalReviewMiddleware`（挂起等审阅）。
+    ① **必须拆开**：框架把每个中间件的 `before_agent` 串成独立的图节点，前一个的
+    返回值先落进状态、后一个才拿得到——合成一个节点的话，挂起时它的返回值根本没写进
+    状态，恢复时只能重新起草一遍，**用户审的是第一版、最后定稿的却是第二版**。
+    ② **顺序不能换**（起草 → 审阅），也**必须排在 `RubricMiddleware` 前面**：审阅节点
+    写完 rubric 之后框架那个 `before_agent` 才跑，它要看到新 rubric 才会重置评分簿记。
+    ③ **一个节点里可以调多次 `interrupt()`**，框架按调用顺序匹配恢复值——「打回重写」
+    就靠这个：恢复时循环把上次的恢复值**重放**一遍，于是同一份反馈会起草两次，**用
+    实例级缓存按 (目标, 反馈) 复用**。④ **接受/修改时前端必须回传 `criteria`**：
+    重放会重新起草，不回传的话定稿的是用户没看过的那一版。⑤ 侦察 agent 用
+    `create_agent` + `FilesystemMiddleware(tools=[只读四个])`——**写工具根本不注册**，
+    模型看不到就不会调；它没有 shell（backend 支持命令执行时框架拒绝 `permissions`）。
+    ⑥ fork 子 agent 会继承父级全部 middleware，要用同名 `enabled=False` 实例顶掉
+    （`apply_goal_flow_policy()`）。⑦ **前端不送 rubric**（第 26 条 ⑤）：标准由后端
+    写进图状态，跨轮次、跨刷新都在。*→ §3.25*
 
 ---
 

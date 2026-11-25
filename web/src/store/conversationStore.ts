@@ -12,6 +12,7 @@ import {
   cancelRun as cancelRunApi,
   joinRunStream,
   resumeAskUser,
+  resumeGoalReview,
   resumeRun,
   streamRun,
   type RunHandlers,
@@ -25,6 +26,8 @@ import type {
   ApprovalRequest,
   AskUserAnswers,
   AskUserRequest,
+  GoalReviewDecision,
+  GoalReviewRequest,
   Message,
   RunOptions,
   SubagentSession,
@@ -84,7 +87,6 @@ function hydrateTaskSettings(thread: Thread): void {
   if (Array.isArray(metadata.skills)) {
     patch.skills = metadata.skills.filter((s): s is string => typeof s === 'string')
   }
-  if (typeof metadata.rubric === 'string') patch.rubric = metadata.rubric
   if (Object.keys(patch).length === 0) return
 
   useTaskStore.getState().hydrate(thread.thread_id, patch)
@@ -118,6 +120,21 @@ export interface PendingAskUser {
   threadId: string
   /** 待回答的问题 */
   request: AskUserRequest
+}
+
+/**
+ * 一份待审阅的验收标准。
+ *
+ * 第三种挂起：`/goal` 流程第 ② 段——agent 起草完标准，等用户点头。
+ * 点头之后标准才写进 rubric，主 agent 才开始干活。
+ */
+export interface PendingGoalReview {
+  /** 卡片 id，用来定位要改状态的那一段 */
+  id: string
+  /** 属于哪个线程（恢复时要用它发请求） */
+  threadId: string
+  /** 待审阅的标准 */
+  request: GoalReviewRequest
 }
 
 export interface ConversationState {
@@ -159,6 +176,8 @@ export interface ConversationState {
   pendingApproval: PendingApproval | null
   /** 图挂起等用户回答问题时的待答问题 */
   pendingAskUser: PendingAskUser | null
+  /** 图挂起等人审阅验收标准时的待审内容 */
+  pendingGoalReview: PendingGoalReview | null
 
   loadThreads: () => Promise<void>
   createThread: () => Promise<string | null>
@@ -185,6 +204,19 @@ export interface ConversationState {
    * 发一个空答案表过去，后端会告诉模型「用户没有回答这些问题」。
    */
   answerAskUser: (answers: AskUserAnswers, options?: { skip?: boolean }) => void
+  /**
+   * 提交对验收标准的审阅结果，让图从审阅那个点继续跑。
+   *
+   * 接受和修改都要带上 `criteria`——**用户点头的就是这几条**。后端恢复时
+   * 会重放上一次的恢复值（等于又起草了一次），不回传的话最后定稿的可能
+   * 是用户没看过的那一版。
+   *
+   * 打回带 `feedback`：后端拿它重新起草一版，再挂起等你看第二版。
+   *
+   * **定稿之后前端不用再管 rubric**：后端审阅通过时已经把标准写进图状态
+   * （按 thread 粘滞），后续每一条消息都会带着它跑，交付前按标准逐条核验。
+   */
+  reviewGoal: (decision: GoalReviewDecision) => void
   /** 记一份子 agent 会话（流式事件或从 /state 还原时都会调） */
   putSubagentSession: (threadId: string, session: SubagentSession) => void
   clearError: () => void
@@ -336,6 +368,40 @@ function presentAskUser(threadId: string, request: AskUserRequest, messages: Mes
 }
 
 /**
+ * 用持久化的 state.interrupts 重建审阅卡片（刷新/断线后的关键一步）。
+ *
+ * 第三条路：审批、提问、审阅三种挂起串行，一次只挂一种。
+ */
+function presentGoalReview(
+  threadId: string,
+  request: GoalReviewRequest,
+  messages: Message[],
+): void {
+  const id = nextId('goalreview')
+  const cleaned = stripUnresolvedTools(messages)
+  const pending = emptyAssistant(threadId)
+  pending.parts = [{ kind: 'goal_review', id, request, status: 'pending' }]
+
+  useConversationStore.setState((prev) => {
+    const thread = prev.threads?.find((item) => item.thread_id === threadId)
+    const next = {
+      messages: { ...prev.messages, [threadId]: cleaned },
+      titles: { ...prev.titles, [threadId]: deriveTitle(thread, cleaned) },
+    }
+    if (prev.activeThreadId !== threadId) return next
+    return {
+      ...next,
+      pendingMessage: pending,
+      pendingThreadId: threadId,
+      pendingGoalReview: { id, threadId, request },
+      isGenerating: false,
+      recovering: false,
+      cancelRequested: false,
+    }
+  })
+}
+
+/**
  * 把 /state 里的子 agent 会话写回 store。
  *
  * 刷新页面后子 agent 的会话页要还在——transcript 存在图状态里，
@@ -345,6 +411,21 @@ function restoreSubagentSessions(threadId: string, sessions: SubagentSession[]):
   for (const session of sessions) {
     putSubagentSession(threadId, session)
   }
+}
+
+/**
+ * 把 /state 里的任务清单写回 store。
+ *
+ * 清单存在图状态里（后端 `graph/todo.py` 的 `write_todos` 写的），
+ * 而图状态由平台的 checkpointer 落盘——所以**运行崩了清单也还在**。
+ * 这里读出来还原到侧边栏，刷新页面或崩溃重开都能看到当时停在哪一条。
+ *
+ * 清单为空时**不清空**已有的：/state 快照可能是旧的（比如运行刚开始、
+ * 模型还没写清单），这时候把侧边栏已有的清单抹掉反而是倒退。
+ */
+function restoreTodos(threadId: string, todos: Todo[]): void {
+  if (todos.length === 0) return
+  useTodoStore.getState().updateTodos(threadId, todos)
 }
 
 /** 以 /state 为准重新加载线程，用于恢复结束后对齐历史 */
@@ -368,6 +449,14 @@ async function refreshThread(threadId: string): Promise<void> {
       return
     }
 
+    if (snapshot.goalReview) {
+      const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages, {
+        unresolvedToolCalls: 'pending',
+      })
+      presentGoalReview(threadId, snapshot.goalReview, messages)
+      return
+    }
+
     if (snapshot.next.length > 0) {
       const runs = await threadApi.listRuns(threadId)
       const active = runs.find(isActiveRun)
@@ -379,6 +468,7 @@ async function refreshThread(threadId: string): Promise<void> {
 
     const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages)
     restoreSubagentSessions(threadId, snapshot.subagentSessions)
+    restoreTodos(threadId, snapshot.todos)
     const state = useConversationStore.getState()
     // 刷新期间用户已经发了新消息：别把新运行的 pending 状态冲掉
     if (state.isGenerating || state.pendingThreadId) return
@@ -450,6 +540,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
           unresolvedToolCalls: 'pending',
         })
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
+        restoreTodos(threadId, snapshot.todos)
         presentInterrupt(threadId, snapshot.interrupts, messages)
         recoveryRunId = null
         return
@@ -460,7 +551,19 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
           unresolvedToolCalls: 'pending',
         })
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
+        restoreTodos(threadId, snapshot.todos)
         presentAskUser(threadId, snapshot.askUser, messages)
+        recoveryRunId = null
+        return
+      }
+
+      if (snapshot.goalReview) {
+        const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages, {
+          unresolvedToolCalls: 'pending',
+        })
+        restoreSubagentSessions(threadId, snapshot.subagentSessions)
+        restoreTodos(threadId, snapshot.todos)
+        presentGoalReview(threadId, snapshot.goalReview, messages)
         recoveryRunId = null
         return
       }
@@ -468,6 +571,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
       if (snapshot.next.length === 0) {
         const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages)
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
+        restoreTodos(threadId, snapshot.todos)
         useConversationStore.setState((prev) => {
           const thread = prev.threads?.find((item) => item.thread_id === threadId)
           return {
@@ -753,6 +857,29 @@ function createRunHandlers(threadId: string, options: RunHandlerOptions = {}): R
       })
     },
 
+    onGoalReview(request) {
+      // 审阅验收标准：第三种挂起，一次只挂一种。
+      const id = nextId('goalreview')
+      const state = useConversationStore.getState()
+
+      if (state.pendingMessage) {
+        patchPending((msg) => ({
+          ...msg,
+          parts: [...msg.parts, { kind: 'goal_review', id, request, status: 'pending' }],
+        }))
+      } else {
+        const pending = emptyAssistant(threadId)
+        pending.parts = [{ kind: 'goal_review', id, request, status: 'pending' }]
+        useConversationStore.setState({ pendingMessage: pending, pendingThreadId: threadId })
+      }
+
+      useConversationStore.setState({
+        pendingGoalReview: { id, threadId, request },
+        isGenerating: false,
+        recovering: false,
+      })
+    },
+
     onConnectionLost(runId) {
       if (options.recovered) {
         // join 回来的流也断了：退回轮询 state，至少能拿到最终结果
@@ -777,9 +904,9 @@ function createRunHandlers(threadId: string, options: RunHandlerOptions = {}): R
       cancelCurrentRun = null
       const state = useConversationStore.getState()
 
-      // 图挂起等人确认 / 等人回答：消息先不落位，等用户处理完再继续往这条
-      // 消息上追加
-      if (state.pendingApproval || state.pendingAskUser) {
+      // 图挂起等人确认 / 等人回答 / 等人审阅：消息先不落位，等用户处理完
+      // 再继续往这条消息上追加
+      if (state.pendingApproval || state.pendingAskUser || state.pendingGoalReview) {
         useConversationStore.setState({ isGenerating: false, recovering: false })
         return
       }
@@ -832,6 +959,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   cancelRequested: false,
   pendingApproval: null,
   pendingAskUser: null,
+  pendingGoalReview: null,
 
   async loadThreads() {
     set({ loading: true })
@@ -892,6 +1020,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       pendingThreadId: null,
       pendingApproval: null,
       pendingAskUser: null,
+      pendingGoalReview: null,
       isGenerating: false,
       recovering: false,
       cancelRequested: false,
@@ -912,11 +1041,15 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       if (thread) hydrateTaskSettings(thread)
 
       const active =
-        snapshot.next.length > 0 || snapshot.interrupts.length > 0 || !!snapshot.askUser
+        snapshot.next.length > 0 ||
+        snapshot.interrupts.length > 0 ||
+        !!snapshot.askUser ||
+        !!snapshot.goalReview
       const messages = threadApi.restoreMessages(id, snapshot.rawMessages, {
         unresolvedToolCalls: active ? 'pending' : 'error',
       })
       restoreSubagentSessions(id, snapshot.subagentSessions)
+      restoreTodos(id, snapshot.todos)
 
       set((state) => {
         const thread = state.threads?.find((t) => t.thread_id === id)
@@ -933,6 +1066,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
 
       if (snapshot.askUser) {
         presentAskUser(id, snapshot.askUser, messages)
+        return
+      }
+
+      if (snapshot.goalReview) {
+        presentGoalReview(id, snapshot.goalReview, messages)
         return
       }
 
@@ -1024,6 +1162,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       set({ error: '请先回答 agent 的问题' })
       return
     }
+    if (state.pendingGoalReview) {
+      set({ error: '请先审阅 agent 起草的验收标准' })
+      return
+    }
 
     let threadId = state.activeThreadId
     if (!threadId) {
@@ -1090,9 +1232,6 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       permissions: taskSettings.permissions,
       // 勾选的 skill 也存进去：刷新页面后能回填，不用重新勾一遍
       skills: taskSettings.skills,
-      // 验收标准同理：刷新页面后回填，发送时非空设置 / 空串清除
-      // （语义见 api/run.ts streamRun 的注释）
-      rubric: taskSettings.rubric,
     }
     if (title && title !== '新任务') metadata.title = title
     // **先落盘再开跑**：审批挂起时刷新页面，档位和工作空间是从 metadata 回填的
@@ -1119,7 +1258,13 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   cancelRun() {
     const state = get()
     if (!state.isGenerating) return
-    set({ cancelRequested: true, pendingApproval: null, pendingAskUser: null, recovering: false })
+    set({
+      cancelRequested: true,
+      pendingApproval: null,
+      pendingAskUser: null,
+      pendingGoalReview: null,
+      recovering: false,
+    })
 
     // 有活的流（首次运行或 join 回来的流）就交给它收尾；
     // 纯轮询恢复没有 cancelCurrentRun，需要自己停循环并调 cancel 接口
@@ -1227,6 +1372,59 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     cancelCurrentRun = resumeAskUser(
       pending.threadId,
       answers,
+      runOptions,
+      // 恢复请求本身也会流式返回；结束后以 state 对齐，补上挂起前后没进 pending 的内容
+      createRunHandlers(pending.threadId, { recovered: true }),
+    )
+  },
+
+  reviewGoal(decision) {
+    const pending = get().pendingGoalReview
+    if (!pending) return
+
+    // 接受和修改都要带标准；一条都没有就不该定稿
+    if (decision.action !== 'reject' && decision.criteria.length === 0) {
+      set({ error: '验收标准不能是空的' })
+      return
+    }
+
+    // 先把卡片状态落定，防止连点两次发两次恢复请求；恢复请求本身也是流式运行
+    set({
+      pendingGoalReview: null,
+      recovering: false,
+      isGenerating: true,
+      pendingThreadId: pending.threadId,
+    })
+    if (!get().pendingMessage) {
+      // 从 /state 恢复出来的审阅卡片可能没有 pendingMessage（历史里直接挂卡片时）
+      const pendingMessage = emptyAssistant(pending.threadId)
+      set({ pendingMessage, pendingThreadId: pending.threadId })
+    }
+    const status: 'accepted' | 'edited' | 'rejected' =
+      decision.action === 'reject'
+        ? 'rejected'
+        : decision.action === 'edit'
+          ? 'edited'
+          : 'accepted'
+    patchPending((msg) => ({
+      ...msg,
+      parts: msg.parts.map((part) =>
+        part.kind === 'goal_review' && part.id === pending.id
+          ? { ...part, status }
+          : part,
+      ),
+    }))
+
+    // 任务参数照样原样带回去：工作空间、档位、模型、skill 都跟发起那轮一致。
+    const taskSettings = useTaskStore.getState().resolve(pending.threadId)
+    const runOptions: RunOptions = {
+      ...taskSettings,
+      model: useSettingsStore.getState().selectedId,
+    }
+
+    cancelCurrentRun = resumeGoalReview(
+      pending.threadId,
+      decision,
       runOptions,
       // 恢复请求本身也会流式返回；结束后以 state 对齐，补上挂起前后没进 pending 的内容
       createRunHandlers(pending.threadId, { recovered: true }),

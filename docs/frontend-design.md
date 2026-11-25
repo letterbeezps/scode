@@ -73,7 +73,7 @@
 | 名称 | 是什么 | 数据来源 |
 |------|--------|----------|
 | **任务** | 一次对话线程（thread），对应 URL 里的 `threadId` | `threads` API |
-| **待办** | Agent 自己维护的执行计划（当前只有 mock 可见） | 真实后端未注册 `write_todos`；mock 经 SSE `todos` 事件提供假数据 |
+| **待办** | Agent 自己维护的执行计划 | 真实后端注册了 `write_todos`（`graph/todo.py`），清单落在图状态的 `todos` 键；实时更新走 SSE `todos` 事件，刷新页面从 `/threads/{id}/state` 的 `values.todos` 还原 |
 
 两者按语义拆开：thread 叫**任务**，TodoList 叫**待办**——都叫"任务"时侧边栏会同时出现两个同名区域，用户分不清。
 相关文案（按钮、空态、删除确认）统一按这套叫法。
@@ -86,7 +86,7 @@
 - **新建任务** 按钮
 - **任务列表**：**按工作空间分二级目录**——一级是工作空间，二级是该工作空间下的任务；
   有子 agent 委派记录的任务下面再挂**第三级**（子 agent 会话），见 7.11
-- **待办**：当前任务的 TodoList，独立滚动区（真实后端暂不产生待办，见 7.6）
+- **待办**：当前任务的 TodoList，独立滚动区（清单从哪来，见 7.6）
 - **底部**：模型选择、亮/暗主题切换、设置页入口
 
 折叠状态存在 `uiStore`。mock 模式下底部额外挂一条黄色提示条，避免和真实数据混淆。
@@ -151,6 +151,9 @@ App  (BrowserRouter)
 │   │   ├── UserMessage
 │   │   └── AssistantMessage
 │   │       ├── MarkdownContent → CodeBlock
+│   │       ├── ApprovalCard               人工确认（见 7.8）
+│   │       ├── AskUserCard                 提问（见 7.9 附近）
+│   │       ├── GoalReviewCard              验收标准审阅（见 7.13）
 │   │       └── ToolCallCard
 │   │           ├── ToolCallHeader
 │   │           ├── ToolCallResult
@@ -698,10 +701,19 @@ Deep Agents 的内置工具名固定，但自定义工具（终端、git 等）�
 
 ### 7.6 待办（TodoList）
 
-> **当前状态：只有 mock 能产生待办。** 真实后端的 `create_deep_agent()` 没有注册
-> `write_todos` 工具（`agent.py` 的中间件列表里没有 `TodoListMiddleware`，0.7.28 的
-> 默认栈也不带它），所以真实对话不会产生 `todos` 事件。前端这条消费链路是完整的，
-> 但目前只在 mock 数据上可验证。
+> **清单从哪来**：后端 `graph/todo.py` 的 `TodoFileMirrorMiddleware` 注册了 `write_todos`
+> 工具（框架的 `TodoListMiddleware` 默认不带它，必须显式挂）。模型调用它时，清单写进
+> **图状态的 `todos` 键**——图状态由平台的 checkpointer 落盘，所以运行崩了、进程重启了、
+> 页面刷新了清单都还在。
+>
+> 两条消费路径：
+> - **实时**：SSE 里从工具调用的参数抽清单（`events.ts` 的 `extractTodos`），命中
+>   `TODO_TOOLS` 就发 `todos` 事件更新 `todoStore`。
+> - **还原**：`/threads/{id}/state` 的 `values.todos` → `ThreadSnapshot.todos` →
+>   `restoreTodos`（挂在 5 个还原点上）。空数组时**不清空**已有的——快照可能是旧的。
+>
+> 机制的细节（为什么挂载、为什么位置在记忆中间件前面、压缩对可见性的影响）见
+> [`docs/plan-then-exec.md`](plan-then-exec.md)。
 
 - `todos` 事件更新 `todoStore`
 - 侧边栏展示：待办 / 进行中 / 已完成
@@ -709,7 +721,7 @@ Deep Agents 的内置工具名固定，但自定义工具（终端、git 等）�
   同时 `setActiveToolCall` 把它展开，再 `scrollIntoView({ behavior: 'smooth', block: 'center' })`
   滚到视口中间。没有 `toolCallId` 的待办不可点击
 - **真实事件不带 `toolCallId`**：`events.ts` 的 `extractTodos()` 没有把当前工具调用 id
-  写进 todo，所以即使后端以后开始发 `todos`，点击跳转也要先补上这个字段；
+  写进 todo，所以真实后端产生的待办**点了不会跳转**；要支持跳转得先补上这个字段。
   目前只有 mock 的种子数据带 `toolCallId`。
 
 ### 7.7 工作空间
@@ -874,6 +886,64 @@ Deep Agents 的内置工具名固定，但自定义工具（终端、git 等）�
   跳过——宁可少显示，也不要渲染出半截 transcript
 - **工具卡片要拿 `threadId`**：`ToolCallCard` 渲染时从 store 里按
   `subagentSessions[threadId][call.id]` 取，取不到就不渲染面板（不报错、不占位）
+
+### 7.12 验收标准（rubric）
+
+**「什么算做完」的尺子**——但**前端不持有它**。
+
+验收标准只有一个来源：`/goal`（见 7.13）。侦察 agent 起草、人工审阅定稿后，
+**后端**把标准写进图状态的 `rubric` 键，按 thread 粘滞；前端既不发送它、也不
+在本地存一份。所以：
+
+- 输入区**没有**「验收」按钮，也不接受手写标准
+- run 请求的 `input` 只有 `messages`——**不带 `rubric` 键**（带了 `null` 才会
+  清掉后端那份，省略 = 不碰）
+- 后端把标准用在哪（两处）：
+  - 进**主 agent 的系统提示词**（后端 `graph/goal.py` 的中间件）——agent 干活时就知道
+    要满足什么
+  - 进**独立 grader 子 agent**（框架的 `RubricMiddleware`）——交付前逐条核验，不通过
+    自动返工（最多 3 轮）
+
+机制细节见 [`docs/backend/backend.md`](backend/backend.md) §3.25。
+
+### 7.13 `/goal` 目标模式
+
+**把这次要做的事当成目标发出去**，agent 自己起草验收标准，你审过之后才开工，
+交付前按标准逐条核验。
+
+**入口**：斜杠菜单里的 `/goal`（`web/src/lib/commands.ts`）。**带参数**——命令后面
+跟目标正文（`/goal 给 calc 加个 divide 函数`），所以命令判定按**前缀匹配**而不是
+精确匹配（`/goalger` 不算）。
+
+**四步在界面上长这样**：
+
+1. 用户发 `/goal <目标>`（普通消息，渲染成命令气泡）
+2. 图挂起 → 弹出**审阅卡片**（`GoalReviewCard`）：目标 + 起草出的标准（可改）
+3. 用户定稿 → 主 agent 开始干活（标准进它的系统提示词）
+4. 交付前 grader 逐条核验，不过自动返工
+
+**审阅卡片**（`web/src/components/chat/GoalReviewCard.tsx`）：
+
+- **标准是一个 textarea**（一条一行），可以直接改
+- **定稿**：接受当前这版标准（改过文字就算「修改」）。**必须把标准原样回传**——
+  后端恢复时会把上次的恢复值重放一遍（等于又起草了一次），不回传的话最后定稿的
+  可能就是用户没看过的那一版
+- **打回重写**：附一句反馈，后端重新起草一版，再挂起等你看第二版。轮数有上限
+  （载荷里的 `max_rounds`），到顶了按钮禁用——用户连点十几次「打回」是可能的
+- 卡头上显示「第 N 轮」和上一轮用户的反馈
+
+**定稿之后前端不用做任何同步**：标准由后端写进图状态并按 thread 粘滞，后续消息的
+run 不带 `rubric` 键，旧标准继续生效——下一次消息不会把关掉的验收「顺手续命」。
+
+**第三种挂起**：审批卡（放行工具调用）、提问卡（等答案）、审阅卡（等点头）——三者
+都走 `__interrupt__`，靠载荷里的 `value.type` 区分；恢复载荷也各不相同（见
+[`stupid_code/API.md`](../stupid_code/API.md)）。后端的挂起点串行，一次只挂一种。
+
+**刷新页面后卡片还在**：中断载荷由平台的 checkpointer 持久化，
+`loadThreadSnapshot` 从 `state.interrupts` 里读回来重建卡片（跟审批卡、提问卡
+一个路子）。
+
+机制细节见 [`docs/backend/backend.md`](backend/backend.md) §3.25。
 
 ---
 
@@ -1054,12 +1124,13 @@ Shiki 的语言包，属于按需加载，不在首屏关键路径上。
 | 工具卡片四态、按类型差异化渲染 | ✅ |
 | Diff（统一视图，五种输入形态，2000 行截断） | ✅ |
 | Shiki 代码高亮 + 复制 | ✅ |
-| 待办实时同步 + 点击跳转到对应工具调用 | ⚠️ 仅 mock：真实后端未注册 `write_todos`；`todos` 事件与跳转只在 mock 数据上可验证 |
+| 待办实时同步 + 点击跳转到对应工具调用 | ✅（后端 `graph/todo.py` 注册了 `write_todos`，清单在图状态 `todos` 里，刷新后从 `/state` 还原） |
 | 亮/暗主题 | ✅ |
 | 工作空间选择器（系统原生目录框） | ✅ |
 | 权限三级下拉 + 参数传递 | ✅（后端拦截点已落地） |
 | 人工确认卡片（批准 / 拒绝 / 改后执行 + 拒绝理由） | ✅ |
 | 提问卡片（文本 / 单选 / 多选 + 必答校验 + 跳过） | ✅ |
+| `/goal` 目标模式（斜杠命令 + 审阅卡片：定稿 / 修改 / 打回重写） | ✅（见 7.13） |
 | 记忆面板（用户级 + 项目级） | ✅ |
 | skill 勾选（斜杠菜单 + chip + 随请求下发） | ✅ |
 | 模型管理界面（直连 `/admin/models`） | ✅ |

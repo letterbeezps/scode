@@ -140,6 +140,42 @@ export interface AskUserRequest {
  */
 export type AskUserAnswers = Record<string, string | string[]>
 
+/* ------------------------------------------------------------------ goal 审阅 */
+
+/**
+ * agent 起草的验收标准，等人审阅。
+ *
+ * 后端 `stupid_code/graph/goal_flow.py` 在 `/goal` 流程的第 ② 段挂起图，
+ * 把起草结果通过 `__interrupt__` 发过来（载荷的 `type` 是 `goal_review`）。
+ * 用户可以接受、可以改、也可以打回让 agent 重写。
+ */
+export interface GoalReviewRequest {
+  /** 用户原始目标（`/goal` 后面那截） */
+  goal: string
+  /** 侦察 agent 整理过的目标（一句话说清「它」是啥） */
+  objective: string
+  /** 起草出来的验收标准 */
+  criteria: string[]
+  /** 第几轮审阅（1 = 第一版草稿） */
+  round: number
+  /** 最多允许打回重写几轮 */
+  maxRounds: number
+  /** 上一轮打回时用户给的反馈 */
+  feedback?: string
+}
+
+/**
+ * 用户对审阅卡片的回答。
+ *
+ * **接受和修改都要回传 `criteria`**：用户点头的就是这几条。后端恢复时会把
+ * 上一次的恢复值重放一遍，等于又起草了一次——不回传的话，最后定稿的可能
+ * 是用户没看过的那一版。
+ */
+export type GoalReviewDecision =
+  | { action: 'accept'; criteria: string[] }
+  | { action: 'edit'; criteria: string[] }
+  | { action: 'reject'; feedback: string }
+
 /**
  * 人工确认的决定。
  *
@@ -191,6 +227,18 @@ export type MessagePart =
    * ask_user 是「这里需要你拍板，回答了我才能继续」。
    */
   | { kind: 'ask_user'; id: string; request: AskUserRequest; status: 'pending' | 'answered' }
+  /**
+   * 一次待审阅的验收标准。
+   *
+   * `/goal` 流程第 ② 段：agent 起草完标准，挂起等人点头。点头之后标准
+   * 才会写进 rubric，主 agent 才开始干活。
+   */
+  | {
+      kind: 'goal_review'
+      id: string
+      request: GoalReviewRequest
+      status: 'pending' | 'accepted' | 'edited' | 'rejected'
+    }
 
 export interface Message {
   id: string
@@ -284,15 +332,6 @@ export interface RunOptions {
    * 未勾选的只在系统提示词的 skill 列表里，agent 觉得相关时会自己读。
    */
   skills: string[]
-  /**
-   * 任务验收标准（后端 RubricMiddleware）。
-   *
-   * 走 run 的 **input** 而不是 context：它是框架的公开 state key，按 thread
-   * 粘滞。语义：非空 = 设置/换尺子（每次回答交付前由独立 grader 逐条验收，
-   * 不过自动返工）；空串 = 显式清除（后端收到 rubric: null）。UI 所见即
-   * 所是，避免粘滞造成「以为关了其实还在验」的意外。
-   */
-  rubric: string
 }
 
 /* ---------------------------------------------------------------------- 技能 */

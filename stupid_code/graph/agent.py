@@ -9,6 +9,8 @@ from stupid_code.graph.compaction import (
     build_compaction_middleware,
     build_compaction_tool_middleware,
 )
+from stupid_code.graph.goal import build_goal_middleware
+from stupid_code.graph.goal_flow import apply_goal_flow_policy, build_goal_flow_middlewares
 from stupid_code.graph.mcp import load_mcp_tools
 from stupid_code.graph.memory import build_memory_middleware
 from stupid_code.graph.model_switch import (
@@ -45,15 +47,16 @@ mcp_tools = load_mcp_tools()
 # 非只读的 MCP 工具也在这里登记：manual 档下同样要确认
 interrupt_on = build_interrupt_on(mcp_tools=mcp_tools)
 
-# 验收闭环（beta API）：run 的 input 带 `rubric` 键时激活——agent 每次要
+# 验收闭环（beta API）：图状态里有 `rubric` 时激活——agent 每次要
 # 收尾（模型不再调工具）时，由独立的 grader 子 agent 按 rubric 逐条验收
 # 本次 transcript，不通过就注入 gap 反馈跳回模型返工（最多 max_iterations
-# 轮），通过才正常结束。input 不带 rubric 时两个钩子都直接返回，等于不存在。
+# 轮），通过才正常结束。没有 rubric 时两个钩子都直接返回，等于不存在。
 #
 # ① grader 用的模型在**建图时固定**：ChatModelSwitchMiddleware 只换主 agent
 #    的 request.model，管不到 grader 子 agent——所以这里给 default_model。
 # ② rubric 走 **input** 而不是 context：它是框架的公开 state key（按 thread
-#    粘滞），前端语义是「非空=设置/换尺子，null=清除」（见 web/src/api/run.ts）。
+#    粘滞）。**唯一的写者是 `/goal` 流程**（graph/goal_flow.py 的审阅节点），
+#    前端不随 run 送这个键。
 # ③ 位置不敏感：只有 before_agent / after_agent 钩子，不碰提示词不碰模型。
 # ④ 反馈消息进对话历史，带 lc_source="rubric_grader" 标记；验收状态在
 #    state 的 _rubric_status（PrivateStateAttr，从 /threads/{id}/state 读）。
@@ -69,8 +72,10 @@ graph = create_deep_agent(
     # fork 子 agent 还会继承父级全部 middleware，所以再用
     # apply_model_switch_policy() 顶掉模型切换中间件，保证它用自己配置的模型。
     subagents=[
-        apply_model_switch_policy(
-            apply_subagent_policies(spec, default_interrupt_on=interrupt_on)
+        apply_goal_flow_policy(
+            apply_model_switch_policy(
+                apply_subagent_policies(spec, default_interrupt_on=interrupt_on)
+            )
         )
         for spec in load_subagents()
     ],
@@ -169,6 +174,29 @@ graph = create_deep_agent(
         # 它**不进** core 栈的固定槽位（不像 skill 中间件那样被 deepagents
         # 接管），所以这里列表里的位置就是它的最终位置。
         build_todo_middleware(),
+        # 目标与验收标准：把 rubric 送进**主 agent** 的上下文，让它干活时就知道
+        # 「什么算做完」。
+        #
+        # 框架的 RubricMiddleware 只把 rubric 喂给 grader 子 agent——主 agent
+        # 在干活时看不到标准，等于拿错尺子量自己的活。这个中间件补上这一段。
+        #
+        # **位置同样必须在记忆中间件前面**：它也是靠 wrap_model_call 往系统提示词
+        # 追加一块，理由跟上面的清单中间件一样（放后面就落到缓存断点之外）。
+        #
+        # 没有 rubric 的 run 它等于不存在（不追加任何块）。
+        build_goal_middleware(),
+        # /goal 流程：认出斜杠命令 → 只读侦察 agent 起草验收标准 → 挂起等人
+        # 审阅 → 定稿写进 rubric。
+        #
+        # **两个中间件，顺序不能换**：框架把每个中间件的 before_agent 串成
+        # 一条链，前一个节点的返回值先落进状态，后一个才拿得到——审阅节点要
+        # 读起草节点写下的草稿（不然恢复时得重新起草一遍，用户审的第一版
+        # 和最后定稿的会是两版）。
+        #
+        # **必须排在 rubric（框架的 RubricMiddleware）前面**：审阅节点写完
+        # rubric 之后框架那个 before_agent 才跑，它要看到新 rubric 才会重置
+        # 评分簿记。
+        *build_goal_flow_middlewares(default_model),
         build_memory_middleware(),
         RepeatedCallMiddleware(),
         # 验收闭环：见上面的 rubric 说明。挂在最后（after_agent 钩子，

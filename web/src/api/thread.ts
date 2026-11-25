@@ -16,7 +16,9 @@
  */
 import { request, isMockMode } from './client'
 import {
+  extractTodos,
   parseAskUserInterrupts,
+  parseGoalReviewInterrupts,
   parseInterrupts,
   parseSubagentSessions,
   textOf,
@@ -26,12 +28,14 @@ import { mockThreads } from './mock'
 import type {
   ApprovalRequest,
   AskUserRequest,
+  GoalReviewRequest,
   Message,
   MessagePart,
   SubagentSession,
   Thread,
   ThreadRun,
   ThreadStatus,
+  Todo,
   ToolCall,
   ToolResult,
 } from './types'
@@ -155,12 +159,27 @@ export interface ThreadSnapshot {
    */
   askUser: AskUserRequest | null
   /**
+   * 平台已经持久化的「验收标准审阅」中断，刷新后用它重建审阅卡片。
+   *
+   * 第三种中断：`/goal` 流程第 ② 段，agent 起草完标准等人点头。
+   * 三种中断的后端挂起点是串行的，一次只会挂一种。
+   */
+  goalReview: GoalReviewRequest | null
+  /**
    * 子 agent 的会话过程（一次委派 = 一份）。
    *
    * 来自图状态里的 `scode_subagent_sessions` 通道——后端把子 agent 的
    * transcript 存在那儿，刷新页面后靠它还原子 agent 的会话页。
    */
   subagentSessions: SubagentSession[]
+  /**
+   * 任务清单。
+   *
+   * 来自图状态里的 `todos` 键（后端 `stupid_code/graph/todo.py` 的
+   * `write_todos` 工具写的）。图状态由平台的 checkpointer 落盘，
+   * 所以**运行崩了清单也还在**——刷新页面能从这里还原，看到当时停在哪一条。
+   */
+  todos: Todo[]
 }
 
 export async function loadThreadSnapshot(threadId: string): Promise<ThreadSnapshot> {
@@ -173,8 +192,10 @@ export async function loadThreadSnapshot(threadId: string): Promise<ThreadSnapsh
   const rawInterrupts = Array.isArray(state.interrupts) ? state.interrupts : []
   const interrupts = parseInterrupts({ __interrupt__: rawInterrupts }) ?? []
   const askUser = parseAskUserInterrupts({ __interrupt__: rawInterrupts })
+  const goalReview = parseGoalReviewInterrupts({ __interrupt__: rawInterrupts })
   const subagentSessions = parseSubagentSessions(values[SUBAGENT_SESSIONS_KEY])
-  return { rawMessages, next, interrupts, askUser, subagentSessions }
+  const todos = extractTodos(values.todos) ?? []
+  return { rawMessages, next, interrupts, askUser, goalReview, subagentSessions, todos }
 }
 
 /**

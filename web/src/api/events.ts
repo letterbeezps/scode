@@ -29,6 +29,7 @@ import type {
   ApprovalRequest,
   AskUserQuestion,
   AskUserRequest,
+  GoalReviewRequest,
   SubagentMessage,
   SubagentSession,
   Todo,
@@ -48,6 +49,8 @@ export type NormalizedEvent =
   | { type: 'interrupt'; requests: ApprovalRequest[] }
   /** 图挂起等用户回答问题（后端 ask_user 中间件） */
   | { type: 'ask_user'; request: AskUserRequest }
+  /** 图挂起等人审阅验收标准（后端 /goal 流程） */
+  | { type: 'goal_review'; request: GoalReviewRequest }
   /** 子 agent 的会话过程（一次委派 = 一份） */
   | { type: 'subagent_session'; session: SubagentSession }
   | { type: 'error'; message: string }
@@ -115,7 +118,7 @@ export function thinkingOf(content: unknown): string {
     .join('')
 }
 
-function extractTodos(raw: unknown): Todo[] | null {
+export function extractTodos(raw: unknown): Todo[] | null {
   const list = Array.isArray(raw)
     ? raw
     : Array.isArray(asRecord(raw).todos)
@@ -235,16 +238,50 @@ export interface Normalizer {
 }
 
 /**
+ * 从 LangGraph 的 interrupt 事件里取出「待审阅的验收标准」。
+ *
+ * 第三种中断载荷（后两种是 HITL 审批和 ask_user 提问）：`/goal` 流程第 ② 段，
+ * agent 起草完验收标准，挂起等人点头。靠 `value.type === "goal_review"` 区分。
+ *
+ * 恢复时发的 `command.resume` 形状也不同：`{type:"goal_review", action:...}`。
+ */
+export function parseGoalReviewInterrupts(payload: Record<string, unknown>): GoalReviewRequest | null {
+  const raw = payload['__interrupt__']
+  if (!Array.isArray(raw)) return null
+
+  for (const item of raw) {
+    const value = asRecord(asRecord(item).value)
+    if (value.type !== 'goal_review') continue
+
+    const criteria = Array.isArray(value.criteria)
+      ? value.criteria.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      : []
+    const feedback = typeof value.feedback === 'string' ? value.feedback : ''
+    return {
+      goal: typeof value.goal === 'string' ? value.goal : '',
+      objective: typeof value.objective === 'string' ? value.objective : '',
+      criteria,
+      round: typeof value.round === 'number' ? value.round : 1,
+      maxRounds: typeof value.max_rounds === 'number' ? value.max_rounds : 3,
+      feedback: feedback || undefined,
+    }
+  }
+  return null
+}
+
+/**
  * 把 `__interrupt__` 里的中断解析成事件。
  *
  * 一个 chunk 里实际上只会有一种中断——后端的挂起点是串行的（先审批、后提问，
- * 或者反过来），一次只挂一个。但两种都收下：认错一边就把另一边丢了，
+ * 或者反过来），一次只挂一个。但三种都收下：认错一边就把另一边丢了，
  * 那种情况下卡片永远不出现。
  */
 function parseInterruptEvents(payload: Record<string, unknown>): NormalizedEvent[] {
   const out: NormalizedEvent[] = []
   const askUser = parseAskUserInterrupts(payload)
   if (askUser) out.push({ type: 'ask_user', request: askUser })
+  const goalReview = parseGoalReviewInterrupts(payload)
+  if (goalReview) out.push({ type: 'goal_review', request: goalReview })
   const requests = parseInterrupts(payload)
   if (requests) out.push({ type: 'interrupt', requests })
   return out

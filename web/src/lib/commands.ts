@@ -3,14 +3,15 @@
  *
  * 列表里混着两种东西：
  *
- * - **命令**（`/compaction`）：命令本体就是一条**普通消息**——前端把它当普通
- *   消息发出去，后端认出命令就执行对应动作。所以加新命令不需要新的接口，
- *   只需要在这里加一条，再在后端认出它。
+ * - **命令**（`/compaction`、`/goal`）：命令本体就是一条**普通消息**——前端把它
+ *   当普通消息发出去，后端认出命令就执行对应动作。所以加新命令不需要新的
+ *   接口，只需要在这里加一条，再在后端认出它。
  * - **skill**（`/<skill 名>`）：**不是消息**。选中它只是把这个 skill 勾进
  *   本次对话（勾选的会被钉进上下文），输入框里的文字不动。
  *
- * 后端认哪个命令：见后端 `stupid_code/graph/compaction.py` 的 `COMPACTION_COMMAND`。
- * 两边的字面量要一致，改一边记得改另一边。
+ * 后端认哪个命令：见后端 `stupid_code/graph/compaction.py` 的 `COMPACTION_COMMAND`
+ * 和 `stupid_code/graph/goal.py` 的 `GOAL_COMMAND`。两边的字面量要一致，
+ * 改一边记得改另一边。
  */
 import type { SkillInfo, SkillScope } from '../api/types'
 
@@ -25,6 +26,13 @@ export interface SlashCommand {
   kind?: 'command' | 'skill'
   /** skill 的作用域（只有 kind === 'skill' 时有） */
   scope?: SkillScope
+  /**
+   * 命令是否带参数（后面跟一段文字）。
+   *
+   * 带参数的命令**不能精确匹配**：`/goal 把限流做对` 是一条完整消息，
+   * 命令本体只是前缀。判定命令消息时按前缀匹配。
+   */
+  takesArgument?: boolean
 }
 
 export const SLASH_COMMANDS: SlashCommand[] = [
@@ -33,6 +41,14 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     title: '压缩对话历史',
     description: '把之前的对话总结成一段摘要，释放上下文窗口（旧消息会存成文件，需要时还能读回来）',
     kind: 'command',
+  },
+  {
+    command: '/goal',
+    title: '设定任务目标',
+    description:
+      '把这次要做的事当成目标发出去：agent 先读仓库起草验收标准，你审过之后才开工，交付前按标准逐条核验',
+    kind: 'command',
+    takesArgument: true,
   },
 ]
 
@@ -56,8 +72,16 @@ export function skillToMenuItem(skill: SkillInfo): SlashCommand {
  *
  * 用来把命令渲染成「命令气泡」而不是普通聊天气泡——`/compaction` 显示成一句话
  * 看着像用户在说胡话。
+ *
+ * **带参数的命令按前缀匹配**：`/goal 把限流做对` 也是一条 `/goal` 命令，
+ * 精确匹配会漏掉它（漏掉的后果是它被渲染成普通聊天气泡，而不是命令气泡）。
  */
 export function isSlashCommand(content: string): boolean {
   const text = content.trim()
-  return SLASH_COMMANDS.some((cmd) => cmd.command === text)
+  return SLASH_COMMANDS.some((cmd) => {
+    if (cmd.command === text) return true
+    if (!cmd.takesArgument) return false
+    // 前缀后面必须跟空白：`/goalger` 不是 `/goal` 命令
+    return text.startsWith(cmd.command) && /\s/.test(text[cmd.command.length] ?? '')
+  })
 }

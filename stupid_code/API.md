@@ -287,8 +287,7 @@ Accept: text/event-stream
 {
   "assistant_id": "code_agent",
   "input": {
-    "messages": [{"role": "user", "content": "你好"}],
-    "rubric": "1. 所有公开函数有类型注解 2. 测试全部通过"
+    "messages": [{"role": "user", "content": "你好"}]
   },
   "stream_mode": ["updates", "messages"],
   "on_disconnect": "continue",
@@ -302,19 +301,18 @@ Accept: text/event-stream
 ```
 
 - `assistant_id`：来自 `VITE_ASSISTANT_ID`，默认 `code_agent`
-- `input.rubric`：**任务验收标准**（可选键，走 input 而不是 context）。
-  后端 `RubricMiddleware` 的公开 state key。语义由前端固定为「UI 所见即所是」：
-  - 非空字符串 = 设置/换尺子。agent 每次收尾（模型不再调工具）时，由独立的
-    grader 子 agent（用后端默认模型）按 rubric 逐条验收本次 transcript，
-    `needs_revision` 则注入反馈返工，最多 3 轮；`satisfied` / 超限 / 评审出错
-    才正常结束（最后一次回答原样返回）。
-  - `null` = 显式清除。**注意不能省略这个键**：rubric 按 thread 粘滞，省略只
-    表示「这次不改」，state 里的旧值继续生效。
+- `input`：目前只有 `messages`。
+- **验收标准（rubric）不由前端传**：它只由 `/goal` 产生——侦察 agent 起草、人工审阅
+  定稿后，后端把标准写进图状态的公开 key `rubric`，**按 thread 粘滞**（后面的普通
+  消息继续带着这份标准验收）。前端**不送这个键**。
+  - agent 每次收尾（模型不再调工具）时，由独立的 grader 子 agent（用后端默认
+    模型）按 rubric 逐条验收本次 transcript，`needs_revision` 则注入反馈返工，
+    最多 3 轮；`satisfied` / 超限 / 评审出错才正常结束（最后一次回答原样返回）。
   - 恢复挂起的运行（`command.resume`）**不需要带**：rubric 已在图状态里，
     挂起的那次 run 的 before_agent 已经跑过。
   - 返工反馈消息会进对话历史（`name="rubric_grader"`、`lc_source` 标记）；验收
     状态在图状态的 `_rubric_status`（从 `GET /threads/{thread_id}/state` 读）。
-  见 `stupid_code/graph/agent.py` 的 rubric 说明
+    见 `docs/backend/backend.md` §3.25
 - `stream_mode`：`["updates", "messages"]`——`updates` 给工具调用、工具结果和人工确认
   （节点跑完推一次），`messages` 给模型层的实时流（正文和思考逐块出来）。
   不取 `values`：每次都回传全量状态，噪音大。
@@ -462,7 +460,50 @@ Accept: text/event-stream
   如实告诉模型
 - `context` 里那四个参数同样建议原样带回，理由跟审批一样
 
-两种挂起**不会同时出现**：后端的挂起点是串行的，一次只挂一种。
+#### 恢复一次「验收标准审阅」的挂起
+
+第三套恢复载荷。`/goal` 流程第 ② 段——agent 起草完验收标准，图挂起等人点头：
+
+```http
+POST /threads/{thread_id}/runs/stream
+Content-Type: application/json
+Accept: text/event-stream
+
+{
+  "assistant_id": "code_agent",
+  "command": {
+    "resume": {
+      "type": "goal_review",
+      "action": "accept",
+      "criteria": ["第一条标准", "第二条标准"]
+    }
+  },
+  "stream_mode": ["updates", "messages"],
+  "on_disconnect": "continue",
+  "context": { "...": "跟发起那轮一样" }
+}
+```
+
+- `action` 三选一：`accept`（接受）、`edit`（改了）、`reject`（打回重写）
+- **接受和修改都要带 `criteria`**：用户点头的就是这几条。后端恢复时会把上一次的
+  恢复值重放一遍（等于又起草了一次），不回传的话最后定稿的可能就是用户没看过的那一版
+- 打回时带 `feedback`（一句话说明哪里不对），后端拿它重新起草一版，再挂起等你看第二版
+- `type` 写 `goal_review`：**只是自文档用的标记，后端不读它**（跟 `ask_user` 一样）。
+  真正区分三种中断的是**挂起载荷**里的 `value.type`（前端读它）
+- 挂起载荷的形状：
+
+  ```json
+  {"type": "goal_review", "goal": "用户原始目标", "objective": "侦察 agent 整理过的目标",
+   "criteria": ["..."], "round": 1, "max_rounds": 3, "feedback": ""}
+  ```
+
+- `round` / `max_rounds`：第几轮审阅、最多允许打回几轮。前端在最后一轮禁用
+  「打回重写」；后端再多一层兜底（轮数用尽就**不设 rubric**，这轮按「没有验收
+  标准」继续干活）
+- 定稿之后**前端不用做任何同步**：标准由后端写进图状态并按 thread 粘滞，后续消息的
+  run 不带 `rubric` 键，旧标准继续生效（`input` 里带 `rubric: null` 才会清掉它）
+
+三种挂起**不会同时出现**：后端的挂起点是串行的，一次只挂一种。
 
 ### `POST /threads/{thread_id}/runs/{run_id}/cancel`
 

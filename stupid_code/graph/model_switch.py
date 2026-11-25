@@ -83,6 +83,20 @@ def resolve_selected_model(default_model: BaseChatModel) -> BaseChatModel:
     return default_model if model is None else model
 
 
+def resolve_runtime_model(runtime: Any, default_model: BaseChatModel) -> BaseChatModel:
+    """按 `runtime.context.model` 建模型，取不到退回 default_model。
+
+    **给拿得到 Runtime 的钩子用**（比如 `before_agent` 里的验收标准起草）：
+    直接读 `runtime.context` 比读 configurable 镜像准——镜像是平台抄过去
+    的一份，只给拿不到 Runtime 的路径（摘要）用。
+
+    返回的可能是**另一个实例**（每次调用都重新按配置建）：起草这类事
+    本来就是独立的一次调用，用当前选中的供应商即可。
+    """
+    model = _select_model(run_context_of(runtime).model)
+    return default_model if model is None else model
+
+
 class ChatModelSwitchMiddleware(AgentMiddleware[Any, Any, Any]):
     """把 `request.model` 换成用户在界面上选中的那个模型。
 

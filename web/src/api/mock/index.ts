@@ -127,7 +127,12 @@ export const mockThreads = {
 
   state(threadId: string): unknown {
     return {
-      values: { messages: rawMessages.get(threadId) ?? [] },
+      // values.todos：任务清单。跟真实后端一致——清单存在图状态里，
+      // 刷新页面靠它还原（见 web/src/api/thread.ts 的 loadThreadSnapshot）
+      values: {
+        messages: rawMessages.get(threadId) ?? [],
+        todos: todosByThread.get(threadId) ?? [],
+      },
       next: [],
       tasks: [],
       interrupts: [],
@@ -312,10 +317,6 @@ export const mockRuns = {
         )
       }
 
-      // 验收标准同理：回显「已在验收」，前端开发时能看出 rubric 随请求发出了
-      if (options.rubric.trim()) {
-        await emitText(`（mock）已按验收标准核验：${options.rubric.trim()}\n\n`, 8)
-      }
 
       for (const step of scriptFor(message)) {
         if (signal.aborted) break

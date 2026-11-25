@@ -80,7 +80,11 @@ scode 固定传 `--no-reload`（reload 会监视工作空间，agent 写文件�
 | [graph/mcp.py](graph/mcp.py) | MCP 工具加载：按 `conf/mcp.json` 连服务器取工具（并行 + 总预算限时）、加 `mcp__{服务器}__{工具}` 前缀、检测重名；**每个服务器一条长会话**（专用 MCP 线程 + worker 队列，同服务器调用串行，失败自动重连）；用 adapter 的 `tool_interceptors` 兜传输层失败并在调用期重试一次。协议本身交给 `langchain-mcp-adapters` / 官方 `mcp` SDK |
 | [graph/permissions.py](graph/permissions.py) | 危险操作人工确认：权限档位解析（manual/normal/auto）+ 危险命令识别 + `interrupt_on` 的 `when` 谓词；档位记进图状态，恢复时的判定不受客户端回传值影响。**写记忆文件也在拦截范围内**（判据只看路径，纯字符串不碰 FS） |
 | [graph/repeated_calls.py](graph/repeated_calls.py) | 拦同一个 tool 用同一组参数反复失败：连续失败到阈值就不再执行，返回一条错误消息让模型换思路（阈值 3）。判定扫消息历史（工具结果在执行后才写回 state），HITL 拒绝和本中间件自己的拦截消息都不计入 |
+| [graph/ask_user.py](graph/ask_user.py) | 问用户：`ask_user` 工具 + `after_model` 里的中断（挂起时这一轮的工具一个都还没执行，恢复时不会重复跑副作用） |
 | [graph/todo.py](graph/todo.py) | 任务清单：`write_todos` 工具（deepagents 0.7.28 不默认带它，必须显式挂）+ 清单镜像到 `<工作空间>/.scode/todos.json` |
+| [graph/goal.py](graph/goal.py) | 目标与验收标准：`/goal` 命令字面量、审阅载荷的形状与解析、把验收标准（和目标）注入**主 agent** 的系统提示词 |
+| [graph/goal_scout.py](graph/goal_scout.py) | 只读侦察 agent：起草验收标准用。写工具**根本不注册**，也没有 shell |
+| [graph/goal_flow.py](graph/goal_flow.py) | `/goal` 流程：`GoalDraftMiddleware`（起草）+ `GoalReviewMiddleware`（挂起等审阅，通过后写 rubric）。两个 `before_agent` 节点，顺序不能换 |
 | [graph/persistence.py](graph/persistence.py) | SQLite 持久化工厂：`AsyncSqliteSaver`（checkpoint）+ `AsyncSqliteStore`（store），都指向 `../data/langgraph.db` |
 | **配置解析**（`config/`） | |
 | [config/model.py](config/model.py) | 加载与校验 `../../conf/config.toml`，构建模型实例；CRUD helpers |
