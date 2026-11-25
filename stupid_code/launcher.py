@@ -230,7 +230,7 @@ def _terminate(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
-def _handle_sigterm(*_) -> None:
+def _handle_sigterm(*_: object) -> None:
     """SIGTERM 转成 KeyboardInterrupt，复用 finally 里的整组清理逻辑。"""
     raise KeyboardInterrupt()
 

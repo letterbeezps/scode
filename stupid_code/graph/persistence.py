@@ -10,6 +10,7 @@ API 服务器在启动时加载并管理生命周期。
 from __future__ import annotations
 
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -26,7 +27,7 @@ DB_PATH = os.path.join(_DB_DIR, "langgraph.db")
 
 
 @asynccontextmanager
-async def checkpointer():
+async def checkpointer() -> AsyncIterator[AsyncSqliteSaver]:
     """异步上下文管理器，yield 一个 AsyncSqliteSaver 实例。
 
     必须用异步版本：langgraph_api 的运行时全部走 aput/aget_tuple 等异步方法，
@@ -37,7 +38,7 @@ async def checkpointer():
 
 
 @asynccontextmanager
-async def store():
+async def store() -> AsyncIterator[AsyncSqliteStore]:
     """异步上下文管理器，yield 一个 AsyncSqliteStore 实例。"""
     async with AsyncSqliteStore.from_conn_string(DB_PATH) as s:
         yield s

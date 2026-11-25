@@ -5,6 +5,6 @@ import sys
 sys.dont_write_bytecode = True
 
 
-def start():
+def start() -> None:
     from stupid_code.launcher import main
     main()
