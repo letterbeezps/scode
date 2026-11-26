@@ -1,983 +1,669 @@
-# scode 面试问答准备
+# AI Agent 开发面试文档（基于 scode）
 
-面向「AI Agent 开发」岗位面试的自用材料。每题给三样东西：**能直接说出口的答案**、**代码锚点**（面试官要看代码时直接翻）、**追问预案**（大概率会深挖的方向）。
-
-所有代码引用都带 `文件:行号`，行号对应当前仓库状态。
-
----
-
-## 0. 开场自述（30 秒）
-
-> 我做了一个网页版的 code agent，叫 scode：前端是独立的 Vite + React SPA，后端基于 LangChain Deep Agents + LangGraph，跑在本地，对接真实磁盘和本机 shell。
+> 这份文档面向「拿 scode 去面 AI Agent / LLM 应用开发岗」这一个场景：先把项目里**已经有的**东西讲清楚，再把**没有的、做错的、将就的**东西摆出来，连同改进方案一起讲——面试官最想听的往往是后者。
 >
-> 它不是玩具 demo，有三个我认为能体现工程判断的地方：
-> 一是**上下文管理**——上下文压缩、长期记忆、skill 渐进式披露，这三块都自己接管了框架的实现；
-> 二是**HITL**——危险操作的人工确认不是靠提示词约束，是在工具层强制执行的，而且档位判定落在图状态里，不信客户端回传的值；
-> 三是**协议层**——SSE 走手写解析，同时订阅 `updates` + `messages` 两档流并自己算增量去重，断线后有三级恢复策略。
->
-> 我可以就其中任何一块展开讲。
-
-**关键词锚点**：`stupid_code/graph/agent.py:60`（建图）、`stupid_code/graph/permissions.py:389`（HITL 配置）、`web/src/api/events.ts:246`（事件归一化）。
+> - 代码事实以仓库当前版本为准（整理于 2026-11-25）。锚点写成 `路径:行号`，行号会漂，符号名更稳。
+> - 每个主题都按「结论 → 为什么这么选 → 代码在哪 → 可以被追问什么」组织。**没把握的数字和结论不要背，去看对应代码。**
+> - 深挖细节的权威来源：`docs/backend/backend.md`（现状 + 已验证的事实）、`AGENTS.md`（31 条硬约束）、`docs/overall-design.md`（目标契约）。
 
 ---
 
-## 1. 架构速览
+## 0. 开场：怎么介绍这个项目
 
-```
-浏览器 (React SPA, :5173)
-   │  fetch + ReadableStream 手写 SSE
-   ▼
-LangGraph Agent Server (:2024)
-   │  graph/agent.py → create_deep_agent()
-   ├── middleware 栈（顺序有讲究，见 §2.2）
-   ├── backend: CompositeBackend → 真实磁盘 + 本机 shell
-   └── interrupt_on → HITL 挂起 / 恢复
-   ▼
-持久化
-   ├── checkpoint → SQLite (stupid_code/data/langgraph.db)
-   ├── store      → 同一个 SQLite
-   └── thread 索引 → .langgraph_api/.langgraph_ops.pckl
-```
+### 一句话
 
-**规模**：后端 ~6200 行 Python，前端 ~8900 行 TS/TSX。
+一个网页版的 code agent：后端用 LangChain Deep Agents + LangGraph 搭 agent 图，前端是独立的 React SPA；它能在你指定的项目目录里读写文件、跑 shell 命令、调子 agent 和 MCP 工具，危险操作和「需要拍板的事」会挂起等人确认。
 
-**一个值得强调的架构选择**：前端和后端是**两个完全独立的项目**——`pyproject.toml` 只管后端，`web/` 是独立的 pnpm 工程，不参与 uv 依赖管理。理由是前端部署形态（静态站 + nginx）和后端（Python 进程 + 本机文件访问）完全不同，混在一个工具链里只会互相拖累。
+### 30 秒版
+
+> 我做了一个类似 Claude Code / Cursor Agent 的网页版编程 agent。后端基于 LangGraph 的 Deep Agents，核心工作是把框架当成一个「中间件栈」来扩展：模型切换、工作空间、权限确认、长期记忆、技能、上下文压缩、人工确认，每一块都是一个中间件。前端是一个独立的 React SPA，用 SSE 同时订阅两路流来展示实时输出、思考和工具调用。项目里我重点解决的是三类问题：agent 的安全边界（真实磁盘 + 本机 shell 下的权限控制）、人机协作（审批、提问、验收标准三种挂起流程），以及上下文工程（压缩、记忆、prompt 缓存）。
+
+### 2 分钟版（按「问题 → 取舍 → 验证」讲）
+
+1. **问题**：让 agent 真改代码，就必须给它真实的磁盘和 shell；一旦给了 shell，文件权限就没有意义（shell 能绕过任何路径限制）。所以安全边界不能靠提示词，只能做在工具层和挂起流程上。
+2. **做法**：文件工具走 `CompositeBackend` 路由，锁在工作空间内；shell 命令走「权限档位 + 人工确认中间件」；只读的子 agent 干脆不给它 shell（框架硬规则：backend 能跑命令时不接受 `permissions`）。
+3. **取舍**：`normal` 档的危险判定是正则，只拦已知模式——它是降噪过滤器，不是安全边界；要确定性就用 `manual` 档每条命令都问。
+4. **人机协作**：除了框架自带的审批，我自己写了两种挂起——`ask_user`（模型问用户问题，挂在 `after_model` 上，保证同轮的其它工具不会被执行两遍）和 `/goal`（先把用户的含糊目标起草成可核验的验收标准，用户审完再开工，收尾时由独立的 grader 逐条验收）。
+5. **上下文工程**：长期记忆是两个 Markdown 文件（项目级 + 用户级），有长度上限；历史压缩接管了框架的摘要中间件，让摘要用当前选中的模型，并把任务清单确定性地拼回摘要。
+6. **验证方式**：没有自动化测试，靠真实图 + 真实模型抓证据——比如直接抓 `ChatAnthropic` 的入参看系统提示词最终长什么样。
+
+### 项目规模（可以报的数字）
+
+| 项 | 数字 |
+|---|---|
+| 后端 Python | 约 8200 行 |
+| 前端 TS/TSX | 约 9900 行 |
+| 后端依赖 | deepagents 0.7.28、langchain 1.4.6、langgraph 1.2.16、langgraph-api 0.16.1、langchain-mcp-adapters 0.3.2、mcp 1.30.0 |
+| 前端依赖 | React 19、Vite 8、TypeScript 6、Zustand 5、Tailwind 4 |
+| 测试 / CI | **没有**（面试要主动说，见 §4.2） |
 
 ---
 
-## 2. Agent 核心机制
+## 1. 项目全景
 
-### 2.1 任务拆解：三条独立的路径
+### 1.1 架构
 
-**答题要点**：任务拆解在 agent 场景里不是单点能力，而是三条路径并行，每条解决不同问题。
+```mermaid
+flowchart LR
+  subgraph Browser["浏览器：Vite + React 19 + Zustand"]
+    UI["pages / components"]
+    Store["conversationStore<br/>taskStore / settingsStore / uiStore"]
+    Norm["api/events.ts<br/>归一化器"]
+    SSE["api/sse.ts<br/>fetch + 手动解析 SSE"]
+  end
 
-**路径一：子 agent 委派（上下文隔离）**
+  subgraph Server["langgraph dev @ 127.0.0.1:2024"]
+    Platform["langgraph-api 平台<br/>runs/stream · threads/state · checkpointer"]
+    Admin["/admin：Starlette app<br/>threads 删除 · models · memory · skills · workspaces/pick"]
+    Graph["create_deep_agent()"]
+    MW["中间件栈<br/>模型切换 → 工作空间 → 权限档位 → 压缩 → 技能 → ask_user → 清单 → 记忆 → HITL"]
+    Sub["子 agent：reviewer / fixer / summarizer"]
+  end
 
-主 agent 通过 `task` 工具委派。子 agent 有**独立上下文**——这是关键：委派出去的活（比如"审查 300 个文件的依赖关系"）如果占用主 agent 的上下文窗口，主 agent 自己就废了。
+  subgraph Local["本机"]
+    WS["工作空间（运行期参数）"]
+    Mem["~/.scode/memory.md<br/>工作空间/.scode-memory.md"]
+    Sk["skills 目录"]
+    MCP["MCP 服务器"]
+    DB["SQLite + .langgraph_api 索引"]
+  end
 
-子 agent 的配置在 `conf/subagents.toml`，声明 `name` / `description` / `model` / `permissions` 等。
+  UI --> Store --> Norm --> SSE -- "POST /threads/{id}/runs/stream" --> Platform
+  Platform --> Graph --> MW
+  MW --> Sub
+  MW --> WS
+  MW --> Mem
+  MW --> Sk
+  MW --> MCP
+  Platform --> DB
+  UI -- "/admin/*" --> Admin
+```
 
-这里有一个**实测结论**值得讲（`stupid_code/config/prompts.py:31`）：
+仓库形态：根目录 `pyproject.toml` 只管后端，`web/` 是完全独立的 pnpm 项目。后端改动必须重启，监听 `127.0.0.1:2024`；前端 `pnpm dev` 在 5173，`/api/*` 代理到后端。
 
-| 组 | 提示词 | 用户请求 | 结果 |
+### 1.2 一次 run 的生命周期
+
+1. **发起**：前端 `streamRun()`（`web/src/api/run.ts:82`）POST `/threads/{id}/runs/stream`，请求体里有 `input.messages`、`stream_mode: ["updates", "messages"]`、`on_disconnect: "continue"` 和 `context`（workspace / permissions / model / skills）。
+2. **context 过滤**：平台按建图时的 `context_schema=RunContext` 过滤，没声明的键会被丢掉；Python 侧 `runtime.context` 是 `RunContext` 实例（`stupid_code/graph/run_context.py:23`）。
+3. **`before_agent` 链**上各做各的事：权限档位写进图状态（`graph/permissions.py:90`）；校验工作空间并刷新缓存（`graph/workspace.py:341`，必须排在记忆中间件前面，两者共用同一份缓存）；`/goal` 的起草、审阅两个节点（`graph/goal_flow.py:129`、`:214`，必须排在框架 `RubricMiddleware` 前面）；记忆重读（`graph/memory.py:140`）；grader 的 `before_agent`。
+4. **模型调用**（`wrap_model_call`，由外到内）：切换模型（`graph/model_switch.py:117`）→ 工作空间提示词（`graph/workspace.py:361`）→ 压缩判断（`graph/compaction.py:274`）→ 清单 / 验收标准提示词块 → 技能 → 缓存断点。
+5. **`after_model`**：这一轮调了 `ask_user` 就在这里挂起（`graph/ask_user.py:354`）；框架的 HITL 也在这里挂起等审批。
+6. **工具节点**（`wrap_tool_call`）：子 agent 会话绑定（`graph/subagent_trace.py:155`）→ 清单镜像落盘（`graph/todo.py:126`）→ 重复失败拦截（`graph/repeated_calls.py:196`）→ 真正执行。
+7. **收尾**（`after_agent`）：有 rubric 时 grader 逐条验收，不通过就注入反馈跳回模型。
+8. **前端归一化**：`createEventNormalizer()`（`web/src/api/events.ts:342`）把两路流合成 `token / thinking / tool_call / tool_result / todos / interrupt / ask_user / goal_review / subagent_session / error / end`。
+
+### 1.3 什么在「建图时」定死，什么在「运行期」决定
+
+这是这个项目里最值得讲的一张表，因为大量坑都来自「以为能运行期改，其实是建图时定的」。
+
+| 类别 | 内容 | 想改怎么办 |
+|---|---|---|
+| 建图时定死 | 默认模型、系统提示词本体、中间件栈及顺序、harness profile、子 agent 配置（`conf/subagents.toml`）、MCP 工具（`conf/mcp.json`）、压缩阈值（按启动模型的上下文窗口算，`graph/compaction.py:360`）、grader 模型（`graph/agent.py:63`） | 重启后端 |
+| 运行期参数（随请求走 `context`） | `workspace` / `permissions` / `model` / `skills` | 每条消息可以不同 |
+| 按 thread 粘滞的图状态 | `rubric`、`todos`、权限档位记录、`scode_goal_draft`、`scode_subagent_sessions` | 跟着会话走，刷新 / 重启都在 |
+| 全局 | 用户级记忆、全局 skills、模型偏好（浏览器 localStorage） | 不按会话区分 |
+
+### 1.4 建图入口的关键装配
+
+`stupid_code/graph/agent.py:65` 的 `create_deep_agent()`：
+
+- `system_prompt=` 传进去的就是模型看到的几乎全部系统提示词——deepagents 0.7.x **不再垫底内置提示词**，行为准则要自己写全（`stupid_code/config/prompts.py`）。
+- `context_schema=RunContext`、`state_schema=SubagentSessionState`（给子 agent 会话 transcript 开的状态通道）。
+- `backend=`：真实磁盘 + 本机 shell。
+- `tools=`：MCP 工具，建图时静态注册。
+- `subagents=[apply_goal_flow_policy(apply_model_switch_policy(apply_subagent_policies(spec, ...)))]`：三层策略逐层套在子 agent 规格上。
+- **不能传** `checkpointer` / `store`（平台会抛 ValueError）、**不传** `skills=`（会让技能块跑到记忆块后面，破坏缓存断点）。
+
+---
+
+## 2. 主题深挖
+
+每个主题：面试官常问什么 → 怎么答 → 代码锚点 → 追问点。
+
+### 2.1 框架选型与中间件架构
+
+**Q：为什么用 LangGraph / Deep Agents？为什么不用自己写 ReAct 循环？**
+
+- agent 的本质是「模型 ↔ 工具」的循环，自己写一个 while 循环不难；难的是挂起 / 恢复、持久化、人工确认、子 agent、上下文压缩这些横切能力。LangGraph 把它们做成了图 + checkpointer + `interrupt()` 的原语，Deep Agents 在上面提供了现成的文件 / shell / 子 agent / 摘要中间件。
+- 代价：框架还在 0.x，迭代快、行为隐式，需要读源码。这个项目里大量工作是在「驯服」框架而不是「使用」框架——这本身就是很好的面试素材。
+
+**Q：中间件是什么？洋葱模型怎么理解的？**
+
+每个中间件可以挂这些钩子：`before_agent` / `after_agent`（整轮）、`wrap_model_call`（包住模型调用）、`after_model`（模型输出之后、工具执行之前）、`wrap_tool_call`（包住工具调用）。`wrap_*` 是洋葱——**中间件列表里越靠前越外层**，`handler` 调下去才到内层。
+
+- 所以模型切换中间件必须排最前（`graph/agent.py:146`）：内层的缓存断点、记忆中间件看到的是已经换过的模型。
+- `after_model` 钩子按中间件顺序串成独立节点，前一个的返回值先写进状态、后一个才读得到——`/goal` 的起草和审阅**必须拆成两个中间件**就是这条规则导致的（`graph/goal_flow.py:103`、`:182`）。
+
+**Q：deepagents 怎么合并中间件的？你踩过什么坑？**
+
+按 `.name` 合并：名字撞上已有槽位就**原地替换**，不撞就**多挂一份**。框架对自己的中间件返回公开别名，对子类返回类名，所以想让子类「顶掉」框架自带的那一份，必须显式覆盖 `.name`：
+
+- 压缩中间件报成 `SummarizationMiddleware.serialized_name`（从框架问出来，不写死；`graph/compaction.py:122`）。
+- 清单中间件报成 `TodoListMiddleware.__name__`（`graph/todo.py:61`）。
+- 不覆盖的后果是静默的：两份摘要中间件同时跑会重复压缩；两份清单中间件会注册两个 `write_todos`，工具 schema 里出现重名项。
+
+一个细节可以讲：取别名时不能写 `SummarizationMiddleware.name`——那是 property 对象本身，不是字符串，合并键永远对不上（`graph/compaction.py:128`）。
+
+**Q：`mode="fork"` 的子 agent 有什么特殊的？**
+
+fork 会继承父 agent 的**全部中间件**。后果是父级的模型切换、`/goal` 流程都会被带进子图——子 agent 配了自己的模型却被父对话的模型覆盖。解法：往 fork 子 agent 的规格里塞一个**同名但禁用**的实例顶掉继承来的那个（`apply_model_switch_policy()`，`graph/model_switch.py:150`；`apply_goal_flow_policy()`，`graph/goal_flow.py:379`）。`isolated` 子 agent 不继承，不受影响。
+
+### 2.2 状态、持久化与任务参数
+
+**Q：对话状态存哪？**
+
+图状态由平台的 checkpointer 落盘：`langgraph.json` 里配了 `graph/persistence.py` 的 SQLite 工厂，数据在 `stupid_code/data/langgraph.db`。另有 `.langgraph_api/.langgraph_ops.pckl` 是 thread 索引（会话列表的来源）。**持久状态分两处，缺一不可**：删了 ops 索引，平台重启后认不出已有 thread，checkpoint 明明在库里却取不出来。
+
+**Q：为什么不用 `create_deep_agent(checkpointer=...)`？**
+
+`langgraph dev` 下持久化由平台接管，自己传会直接抛 ValueError。`store` 同理（目前配了但零调用——记忆走文件，因为文件人能看、人能手改）。
+
+**Q：任务参数为什么放 `context` 而不是 `configurable`？**
+
+- `workspace` / `permissions` / `skills` / `model` 是**任务级**的：同一个 thread 里前后两条消息可能针对不同目录、不同 skill。全局存不行。
+- `context` 配合 `context_schema=RunContext` 是强类型的，平台会按 schema 过滤；`configurable` 是无类型字典，按字符串键取，容易拼错。
+- 同一请求不能同时带 `context` 和 `config.configurable`（并存 400）。`thread_id` 由调用方放 URL，不要自己塞进 `configurable`。
+- **恢复挂起的运行时这些参数要原样带回去**：前端三套恢复函数（`resumeRun` / `resumeAskUser` / `resumeGoalReview`，`web/src/api/run.ts:161` 起）都带同一份 `context`。
+
+**Q：前端怎么管理任务级参数？**
+
+`taskStore` 按 `threadId` 存，threadId 为空时读写 `draft`；`createThread()` 时 `adoptDraft()` 固化到新 thread 并重置 draft（`web/src/store/taskStore.ts:91`）。设置本身只在内存里，刷新后从 thread metadata 回填（`hydrate`，`taskStore.ts:71`；`conversationStore.ts:80`）。`model` 不是任务级的，它是全局偏好（localStorage），但每次 run 仍随请求走。
+
+### 2.3 工具后端与权限边界
+
+**Q：agent 怎么访问文件系统和 shell？**
+
+`graph/backend.py` 构造 `CompositeBackend`：默认路由是 `LocalShellBackend`（真实磁盘 + 本机 shell），`/user-memory/`（`~/.scode/`）和 `/user-skills/`（`~/.scode/.agents/skills/`）是工作空间之外的两条路由。`execute` 默认超时覆盖成 600 秒（框架默认 120 秒，不够跑 `pnpm build`），模型可以用 `timeout` 参数单独调，上限 3600 秒。
+
+**Q：权限是怎么做的？三层各管什么？**
+
+| 层 | 管什么 | 在哪 |
+|---|---|---|
+| 路径路由 | 文件工具只能看到工作空间内的路径（外加两条显式路由） | `CompositeBackend` 路由 |
+| `interrupt_on` | 哪些工具调用要先问人：`execute`（按档位）、`delete`、非只读 MCP 工具、写记忆文件 | `build_interrupt_on()`，`graph/permissions.py:389` |
+| 权限档位 | `manual` 每条命令都问；`normal` 只拦命中危险正则的；`auto` 不打断 | `permission_level()`，`graph/permissions.py:110` |
+
+**必须主动交代的局限**（都在 `docs/backend/backend.md` §6 里）：
+
+- shell 不受路径限制——工作空间只是「默认在哪干活」，不是沙箱。
+- 危险判定是正则（`graph/permissions.py:49`），`rm --recursive --force` 这种等价写法匹配不上。
+- `delete` 在 `normal` 档不拦（删目录是递归的，等价 `rm -rf`）。
+- 用户在卡片上改过的命令不再过危险判定。
+- `/user-skills/` 本意是只读入口，但 `FilesystemBackend` 没有只读开关；`/user-memory/` 覆盖整个 `~/.scode/`。这两条路由下只有记忆文件本身受 HITL 保护。
+
+**Q：为什么「声明了 `permissions` 的子 agent 没有 shell」？**
+
+框架硬规则：backend 支持命令执行时，`FilesystemMiddleware` 不接受 `permissions`——shell 能绕过任何文件权限，两者共存等于假装有权限控制。所以 `reviewer` 这种只读子 agent 被换成无 shell 的磁盘 backend，并且不继承 MCP 工具（`graph/subagent_policy.py:55`）。面试时这句话要点出来：**权限必须做在工具层，而且要跟「能不能跑命令」一起设计**。
+
+**Q：HITL 的恢复有什么硬约束？**
+
+- 恢复时 `when` 谓词会**再跑一次**，所以判定依据要记在图状态里，不能读客户端回传的值——档位变了结论就变了，「批准后变成要拦」会永远批不掉（`PermissionLevelMiddleware`，`graph/permissions.py:90`）。
+- `decisions` 的个数必须和挂起时的 `action_requests` 一样多，否则框架直接抛错。
+- reject 的理由字段叫 `message`，不是 `feedback`。
+- 前端必须原样带回 `context.permissions`（审批挂起期间档位选择器禁用）。
+
+**Q：哪些操作要人工确认，为什么？**
+
+- `execute`：`normal` 拦已知危险模式，`manual` 每条都拦；允许 `edit`（改完再执行）。
+- `delete`：只在 `manual` 拦——删文件是 code agent 的日常，`normal` 拦太吵。
+- 非只读 MCP 工具：只在 `manual` 拦。MCP 的行为由服务器定义，没有可复现的危险模式。
+- 写长期记忆：`normal` 和 `manual` 都拦。理由值得背下来：**代码写错当场能改，记忆写错会一直影响后面每个会话，而且没人知道它是什么时候写错的**。判据只看路径、纯字符串不碰文件系统（`is_memory_path()`，`graph/permissions.py:218`）。
+
+### 2.4 工作空间
+
+**Q：工作空间是运行期参数，怎么做到一张图服务不同目录？**
+
+根目录是 property，走 contextvar + 缓存（`current_workspace()`，`graph/workspace.py:207`）。几条规则：
+
+- 文件系统操作必须在线程里做（框架装了 blockbuster，事件循环里直接做同步 IO 会抛错）。
+- 不合法就失败，不静默退回默认目录；`WorkspaceError` 继承 `ValueError`（`graph/workspace.py:33`）。
+- 没选工作空间 = 用后端默认工作空间，不是拒绝一切。
+- 每轮开跑前重新校验一次（`WorkspaceMiddleware.before_agent`，`graph/workspace.py:341`）；记忆中间件排在它后面，用同一份缓存决定从哪读记忆。
+- 绝对路径要对 `resolved` / `given` 两种形态剥前缀。
+
+**Q：目录选择怎么做？**
+
+系统原生弹窗：`POST /workspaces/pick`（`stupid_code/admin/workspaces.py:192`），macOS / Linux / Windows 各一套实现（`:72` / `:110` / `:142`）。后端不提供「列目录」接口——避免把目录树暴露成一个可枚举的 HTTP 面。无图形界面时前端有手动输入兜底。
+
+### 2.5 长期记忆
+
+**Q：长期记忆怎么实现的？**
+
+`middleware=build_memory_middleware()` 挂 `MemoryMiddleware` 的子类（`graph/memory.py:267`），不用 `create_deep_agent(memory=...)`——框架那份是英文模板、不截断、换工作空间不重读。本项目四条规则：
+
+- 两个作用域：项目级 `<工作空间>/.scode-memory.md`、用户级 `~/.scode/memory.md`。
+- 文件不自动创建；中文模板；注入上限 8000 字，超出保留头 2/3 + 尾 1/3（`graph/memory.py:36`、`:231`）——只截断注入的内容，磁盘文件不动。
+- 换工作空间时重读；同一工作空间内只在会话开始时读一次（记忆块参与 prompt 缓存，每轮重读会让缓存失效）。
+- 写记忆走人工确认（见 §2.3）。
+
+**Q：为什么用文件不用向量库？**
+
+量小、要人能读能改、全量进 prompt 能吃缓存。只有记忆量大到塞不进上下文时才值得上检索——这是可以跟面试官讨论的取舍点（见 §4.4）。
+
+### 2.6 Skills
+
+**Q：技能是怎么加载的？**
+
+两个作用域：全局 `~/.scode/.agents/skills/`、项目级 `<工作空间>/.agents/skills/`。全局是固定路径，项目级跟着运行期工作空间走（`GLOBAL_SKILL_SOURCES`，`graph/skills.py:35`；`build_skills_middleware()`，`graph/skills.py:290`）。
+
+- 用户勾选的 skill 的 `SKILL.md` **全文钉进对话历史**（pin），不是放进系统提示词。
+- pin 在重读时写：同一工作空间 + 同一选择不重读、不重复 pin。
+- **取消勾选不会把已钉内容拿掉**（框架的 pin 语义是追加）——已知的将就。
+- 系统提示词里的技能清单换成中文，工具描述用框架的。
+
+### 2.7 MCP
+
+**Q：MCP 怎么接的？**
+
+- 协议一行不手写，全交给 `langchain-mcp-adapters` / 官方 `mcp` SDK（`load_mcp_tools()`，`graph/mcp.py:86`）。
+- 工具名固定 `mcp__{服务器}__{工具}`，不用 adapter 的 `tool_name_prefix`。
+- 建图时**静态注册**：改 `conf/mcp.json` 要重启；建图时连服务器是同步阻塞的，限时 12 秒（`graph/mcp.py:48`），连不上只是少几个工具，后端照常起。
+- MCP 工具只有异步实现；只读子 agent 不继承 MCP 工具。
+- 安全姿态：只配信任的服务器（stdio 服务器会在启动时执行命令），`conf/mcp.json` 不入库。
+- 「只读」的判定靠工具自报的 `readOnlyHint`（`_is_read_only_mcp_tool()`，`graph/permissions.py:353`）——这一点在面试里要主动承认是弱保证。
+
+### 2.8 子 agent
+
+**Q：子 agent 怎么配置和隔离？**
+
+`conf/subagents.toml` 声明（reviewer 只读审查 / fixer 写前确认 / summarizer 结构化输出）。`apply_subagent_policies()` 统一收紧：
+
+- 继承父级 `interrupt_on`（所以 fixer 这类子 agent 执行命令同样会挂起）。
+- 声明了 `permissions` 的换成无 shell 的 backend，且不继承 MCP 工具。
+- fork 子 agent 顶掉继承来的模型切换和 `/goal` 流程（§2.1）。
+- 模型切换只作用于主 agent，子 agent 用各自配置里的模型。
+
+**Q：子 agent 的过程怎么给前端看的？为什么不用流？**
+
+deepagents 的 `task` 工具内部用 `subagent.invoke()`，**不产生流**——子 agent 侧写 custom 事件能成功，但父图收不到。所以走框架的自定义 state 通道：
+
+- 子 agent 侧 `SubagentTranscriptMiddleware` 在 `after_agent` 里把整轮历史写进通道，用临时键（子 agent 拿不到父图的 tool_call_id）（`graph/subagent_trace.py:120`）。
+- 父图侧 `SubagentSessionBinder` 在 `wrap_tool_call` 里从 task 返回的 `Command.update` 捞出来，用父图那条工具调用的 id 重新编组（`graph/subagent_trace.py:155`）。
+- 通道名 `scode_subagent_sessions`，**不能用 `PrivateStateAttr`**（会被 schema 排除，前端读不到）。
+- 前端从 `updates` 的节点更新里解析（`parseSubagentSessions()`，`web/src/api/events.ts:296`），刷新后从 `/threads/{id}/state` 还原。
+- **保留框架原生 `task` 工具**，别注册同名工具（会报 `Unknown tools`）。
+
+### 2.9 任务清单
+
+**Q：任务清单怎么做的？**
+
+`TodoFileMirrorMiddleware`（框架 `TodoListMiddleware` 的子类，`graph/todo.py:103`）：
+
+- deepagents 0.7.28 **不默认带**清单中间件（只有 openai-codex 的 harness profile 会自己挂），所以必须显式加，否则模型没有 `write_todos`。
+- 清单写进图状态的 `todos` 键，随 checkpoint 落盘——**运行崩了清单也还在**，前端从 `/threads/{id}/state` 的 `values.todos` 还原（`restoreTodos()`，`web/src/store/conversationStore.ts:426`）。
+- 另有一份镜像写到 `<工作空间>/.scode/todos.json`，写失败不打断运行（`_mirror()`，`graph/todo.py:146`）。镜像的粒度是工作空间，同一工作空间开两个会话会被后写的盖掉。
+- 系统提示词换成中文，明确「没干完别标完成」「三步以内不用写」。
+
+### 2.10 上下文工程
+
+**Q：上下文太长怎么办？**
+
+`CompactionMiddleware` 接管框架的摘要中间件（`graph/compaction.py:244`），四个决定：
+
+- `.name` 报成框架那一份的公开别名，**原地顶掉**自带的那份。
+- 用公开扩展点 `summarizer=` 接管摘要调用，让摘要用**当前选中的模型**（`_RuntimeSummaryRunnable`，`graph/compaction.py:170`）。不用 `RunnableLambda` 包同步函数——异步路径会把它丢进线程池，`get_config()` 依赖 contextvar，跨线程拿不到，就静默退回默认模型。
+- 用户发 `/compaction` 强制压缩；判断只看最后一条用户消息（否则命令留在对话里，下一轮会再压一次，`graph/compaction.py:158`）。
+- **把当前任务清单确定性地拼进摘要**（`_finalize()`，`graph/compaction.py:202`）：`write_todos` 的工具返回只在第一次压缩前存在于消息里，压一次就没了；清单从图状态 `state["todos"]` 取，经 contextvar 传给摘要器——同一实例被所有会话并发使用，实例属性会串（`CURRENT_TODOS`，`graph/compaction.py:65`）。
+
+**Q：prompt 缓存怎么考虑的？**
+
+- `MemoryMiddleware` 把 `cache_control` 打在它当时看到的最后一块上，所以「记忆块要在最后」是块序设计的目标；追加提示词块的中间件都要排在记忆中间件前面。
+- 实际块序（真实图抓的，`graph/agent.py:119` 的注释和 `docs/backend/backend.md` §3.24）：作者提示词 → shell 路径 → 工作空间 → 问用户 → 任务清单 → 验收标准 → 长期记忆 → 技能库。技能块因为 deepagents 的槽位替换规则落到了记忆块后面，在断点之外、每轮不进缓存——一个有意识的取舍（改 `.name` 会让子 agent 失去 skill）。
+- 缓存断点只在 anthropic 协议下生效。
+
+### 2.11 模型切换与思考
+
+**Q：运行期切模型怎么做的？为什么用中间件而不是重建图？**
+
+重建图会丢状态、拖慢启动，而一张图要服务所有会话。`ChatModelSwitchMiddleware` 在 `wrap_model_call` 里把 `request.model` 换掉（`graph/model_switch.py:117`）：
+
+- 读 `request.runtime.context.model`——`ModelRequest.runtime` **没有 `.config`，但有 `.context`**（实测确认过，`Runtime` 的字段里没有 `config`）。
+- 只有摘要路径（拿不到 Runtime）才用 `langgraph.config.get_config()` 读平台镜像的 `configurable`。
+- 切换中间件排在最前（最外层）。
+- 只作用于主 agent；fork 子 agent 用禁用实例顶掉。
+- 摘要也走同一个解析入口（`resolve_selected_model()`，`graph/model_switch.py:75`）。
+- 局限：不换 harness profile、不换摘要阈值、选了不存在的模型会静默退回默认模型（只有后端日志有 warning）。
+
+**Q：模型的思考过程是怎么展示的？**
+
+两样东西缺一个就静默失效：思考预算在 `[models.thinking]` 按 `"供应商名:模型名"` 配（只有 anthropic 协议支持，`openai` 配了直接报错）；供应商私有开关在 `[models.providers.*.extra_body]`。MiniMax 带工具时不给 `interleaved_thinking`，思考会被静默丢掉——不报错，响应里就是没有 thinking 块。前端 `thinkingOf()` 同时认 `thinking` 块和标准的 `reasoning` 块（`web/src/api/events.ts:109`）。
+
+### 2.12 人机协作：三种挂起
+
+项目里有三种中断，都走 `__interrupt__`，靠载荷里的 `type` 区分，恢复时发三套不同的 `command.resume`（`web/src/api/events.ts:169`、`:207`、`:248`）：
+
+| 中间件 | 挂在哪个钩子 | 恢复载荷 | 用途 |
 |---|---|---|---|
-| A | 旧（一句话） | "结构化摘要…" | 不委派，自己做 |
-| B | 新（只有策略） | "审查 stupid_code/…" | 不委派，自己做 |
-| C | 新 + 名单 | 同上 | 不委派，自己做 |
-| E | 新（只有策略） | "**用 task 工具委派**，审查 conf/subagents.toml" | 委派 → `reviewer` ✅ |
-| D | 新 + 名单 | 同上 | 委派 → `reviewer` ✅ |
+| HITL（框架） | `after_model` | `{decisions: [...]}` | 这次工具调用放不放行 |
+| `ask_user` | `after_model` | `{type: "ask_user", answers: {...}}` | 模型问用户问题 |
+| `/goal` 审阅 | `before_agent` | `{type: "goal_review", action, criteria}` | 审阅验收标准 |
 
-两个结论：
-1. **提示词里点不点名，模型选子 agent 的结果没差别**——工具描述里那份名单（deepagents 自动从 `subagents.toml` 生成到 `task` 工具的 description 里）就够用，提示词里再抄一份就成了两份真相。
-2. **真正决定委派与否的是用户请求**——明说"用 task 工具委派"就委派，不说就自己干。
+**Q：`ask_user` 为什么挂在 `after_model` 而不是做成普通工具？**
 
-所以**提高委派率的正确做法是改 subagent 的 `description`（让工具描述里的说明更抓眼），而不是往提示词里塞名单**。这是从实验里拿到的结论，不是拍脑袋。
+工具节点执行时同一轮的其它工具调用会一起执行。如果把「问用户」放进工具体，跟它并排的其它工具**已经跑掉了**；挂起恢复时工具节点整体重跑——那些工具会被执行第二遍，`execute` 会真的在本机再跑一遍命令。挂在 `after_model` 时模型这一轮的工具**一个都还没执行**，恢复时只有那个节点重跑。
 
-**路径二：Todo 列表（同一上下文内的进度跟踪）**
+配套的三个细节：
 
-deepagents 内置 `write_todos` 工具，前端把它同步到侧边栏。识别方式是工具名命中集合（`web/src/api/events.ts:52`）。
+- **别摘掉 AIMessage 里的 `ask_user` 调用**：留着它，框架的路由才会跳回模型节点、模型带着答案继续干活；摘掉循环当场结束，答案躺在工具结果里没人看。
+- 工具注册成中间件的工具而不是 `create_deep_agent(tools=)`，isolated 子 agent 就不会继承它。
+- 一轮里多个 `ask_user` 调用时，题目 id 要在合并后跨调用重排——各自归一时都从 `q1` 开始，直接接起来会撞 id，前端按 id 存答案就会有一道题被覆盖（`assign_ids()`，`graph/ask_user.py:116`）。
+- 用户可以「让它自己决定」——答案表留空，后端告诉模型用户没有回答。
 
-**路径三：验收闭环 Rubric（结果把关）**
+**Q：`/goal` 流程是什么？为什么要它？**
 
-`RubricMiddleware`（`stupid_code/graph/agent.py:58`），beta API。图状态里有 `rubric` 时激活：agent 每次要收尾时，由**独立的 grader 子 agent** 按 rubric 逐条验收本次 transcript，不通过就注入 gap 反馈跳回模型返工（最多 3 轮），通过才交付。标准只由 `/goal` 流程产生（前端不送 `rubric` 键）。
+用户说「把登录做一下」，agent 自己理解的「做完了」和用户想的往往不一样。`/goal` 把这件事前置：
 
-注意三个设计细节：
-- grader 的模型在**建图时固定**——模型切换中间件只换主 agent 的 `request.model`，管不到 grader。
-- rubric 走 **input** 而不是 context：它是框架的公开 state key，按 thread 粘滞。
-- 位置不敏感：只有 `before_agent` / `after_agent` 钩子，不碰提示词不碰模型。
+1. 用户输入 `/goal <目标>`。
+2. **起草**：`GoalDraftMiddleware` 起一个只读的侦察 agent（`create_agent` + 只有四个只读工具，写工具根本不注册，没有 shell；`graph/goal_scout.py:95`）去读代码，把目标补成「哪个模块、改完应该是什么行为」，并起草验收标准。
+3. **审阅**：`GoalReviewMiddleware` 挂起，前端出卡片（`web/src/components/chat/GoalReviewCard.tsx`）。用户可以接受 / 直接改 / 附反馈打回重写，最多 3 轮（`MAX_REDRAFT_ROUNDS`，`graph/goal.py:229`）。
+4. **执行**：`GoalContextMiddleware` 把目标和验收标准注入主 agent 的系统提示词（`graph/goal.py:117`）——框架的 `RubricMiddleware` 只把 rubric 喂给 grader，主 agent 自己看不到，等于拿错尺子量自己的活。
+5. **验收**：收尾时独立的 grader 按 rubric 逐条验收，不通过就注入反馈返工，最多 3 轮（`graph/agent.py:63`）。
 
-**代码锚点**：`stupid_code/graph/subagent_policy.py:55`（子 agent 策略组装）、`stupid_code/config/subagent.py`。
+这里能讲的技术点（每条都是踩出来的）：
 
-**追问预案**：
-- *"委派和并行是什么关系？"* → 互不依赖的子任务可以一次并行派出多个。但**子 agent 的 transcript 回收有个并发坑**：它们共用一个临时键（见 §4.5），靠父图侧从每个 task 调用各自的 `Command.update` 里逐个捞才不丢。
-- *"怎么保证子 agent 不越权？"* → 见 §2.5，这是本项目安全设计的核心。
+- **两个中间件必须拆开**：`before_agent` 是独立的图节点，合成一个的话挂起时返回值根本没写进状态，恢复时只能重新起草——用户审的是第一版，定稿的却是第二版。
+- **顺序不能换**，且必须排在框架 `RubricMiddleware` 前面（它要看到新 rubric 才会重置评分簿记）。
+- **一个节点里可以多次调 `interrupt()`**，框架按调用顺序匹配恢复值。恢复时循环会把上次的恢复值**重放**一遍，所以同一份反馈会起草两次——用实例级缓存按（目标, 反馈）复用（`_redraft_cache`，`graph/goal_flow.py:210`）。
+- **接受 / 修改时前端必须回传 `criteria`**：重放会重新起草，不回传的话定稿的是用户没看过的那一版。
+- **rubric 只有 `/goal` 能写**：前端**不随 run 送 `rubric` 键**。送 `null` 等于显式清除——用户刚点完头、下一条消息就把验收关了。省略这个键才是「不碰」。
+
+### 2.13 失败处理
+
+**Q：agent 死循环怎么办？**
+
+`RepeatedCallMiddleware`（`graph/repeated_calls.py:172`）：同一个工具、同一组参数连续返回 `status="error"` 到 3 次（`DEFAULT_THRESHOLD`，`graph/repeated_calls.py:22`）就不再执行，返回一段提示让模型换思路。三个设计点：
+
+- **只数连续的**：中间成功过一次就重新数——失败之后换参数再试是正常行为，不能拦。
+- 参数签名要 `sort_keys=True`：参数顺序不同、内容相同的调用是同一个签名。
+- 拦截消息自己也是 `status="error"`，不排除的话它会把自己算成一次失败，计数越滚越大（实测：拦一次之后每次都拦）。HITL 的拒绝同理，按「不连续」处理。
+
+**Q：框架异常怎么处理的？**
+
+平台会把异常屏蔽成 `{"error": "...", "message": "An internal error occurred"}`，前端把 `error` 和 `message` 拼起来显示（`web/src/api/events.ts:577`）。这还不够——见 §4.6 的改进。
 
 ---
 
-### 2.2 上下文管理：四层，各管各的
+## 3. 前端深挖
 
-**答题要点**：上下文管理在这个项目里拆成了四个独立机制，分别解决不同的问题。面试时**能说清这四层各自解决什么问题**，比说清任何一个实现细节都重要。
+### 3.1 通信层
 
-| 层 | 机制 | 解决什么 | 代码 |
+**Q：SSE 为什么用 fetch 手动解析而不用 `EventSource`？**
+
+`EventSource` 只支持 GET，不能带自定义 header；这个项目要 POST（带 `context`、`command.resume`）。`SseParser` 维护跨 chunk 的解析状态，处理 `event` / `data` / `id` 行（`web/src/api/sse.ts:24`）。
+
+**Q：为什么要订阅两路流？怎么去重？**
+
+- `updates`：节点级快照。工具调用、工具结果、挂起都在这里，但要等节点跑完才推一次，没有过程感。
+- `messages`：模型层的流，文本和思考按块出来。
+
+`messages` 模式给的是**累计快照**不是增量——每条消息带的是「到目前为止」的内容。归一化器存上一份快照，只有「在上一份末尾继续长」的部分才算增量（`fromMessagePartials()`，`web/src/api/events.ts:376`），否则同一段话会被追加很多遍。工具调用用 `seenToolCalls` 按 id 去重；本回合的文本已经从 `messages` 流实时发过，`updates` 里的完整消息就不再发一遍（`web/src/api/events.ts:432`）。
+
+**Q：挂起状态怎么恢复？**
+
+`refreshThread()` 从 `/threads/{id}/state` 加载快照，重建消息、interrupt、ask_user、goal_review、子 agent 会话和清单（`web/src/store/conversationStore.ts:432`）。
+
+### 3.2 断线恢复
+
+`on_disconnect: "continue"` 让后端继续跑，浏览器刷新 / 断网不丢运行。前端的处理（`web/src/store/conversationStore.ts:43`）：
+
+- 发现该 thread 有活跃 run → `startRecoveryPolling()`，每 1.2 秒拉一次 state，10 分钟超时。
+- 用模块级 `recoveryGeneration` 计数器作废旧轮询（切会话 / 取消时自增）。
+- 真正的流重连 `joinRunStream()` 已有（`web/src/api/run.ts:440`），但主路径是轮询。
+
+### 3.3 前端工程
+
+- 状态：Zustand，`conversationStore` 一个文件 1441 行；`taskStore` 管任务级参数。
+- 类型检查只在 `pnpm build` 时跑，`strict` 没开（`noUnusedLocals` / `noUnusedParameters` / `verbatimModuleSyntax` 开着，`web/tsconfig.app.json`）。
+- mock 模式：`VITE_USE_MOCK=true` 时在真实 API 函数内部按 `isMockMode` 分支，接口签名不变（`web/src/api/mock/index.ts`）。
+- 删会话走后端自建的 `DELETE /admin/threads/{id}`（`web/src/api/thread.ts:105`；`stupid_code/admin/threads.py:45`），这样能同时清掉 checkpoint 和 ops 索引两处状态。
+
+### 3.4 HTTP 面与部署
+
+- 后端挂了两个 app（路径写死在 `langgraph.json`）：`graph/agent.py:graph` 是 agent 图，`admin/app.py:app` 是 `/admin` 下的 Starlette 接口（models / memory / skills / 删 thread / `POST /workspaces/pick`），外加 `persistence.py` 的 checkpointer 和 store 两条。
+- **列 assistant 用 `POST /assistants/search`**，`GET /assistants` 返回 405。
+- Docker：`docker compose up --build`。容器里 `/app`（后端代码）和 `/workspace`（工作空间）必须分开，否则 `ModuleNotFoundError`；必须 editable 安装；宿主侧端口只绑 `127.0.0.1`（容器内才绑 `0.0.0.0`）。
+- `web/nginx.conf`：`set` 必须写在 `rewrite` 前面；SSE 那段必须 `proxy_buffering off` + `proxy_read_timeout 3600s`，否则流会被 nginx 缓冲成一坨。
+- `conf/config.toml`（API key）不进镜像、不入库。
+
+---
+
+## 4. 不足与改进（面试重点）
+
+这一节是这份文档最该准备的部分。建议按「**现状（带锚点）→ 为什么是问题 → 怎么改 → 代价是什么**」四步讲，主动说比被问出来好。
+
+### 4.1 安全与沙箱
+
+**S1 工作空间不是沙箱。** agent 有 shell 就能碰整个文件系统，选工作空间只是「默认在哪干活」；文件工具锁在工作空间内，shell 却不受路径限制，两者不一致。
+
+- 改进：真正的隔离——macOS 用 `sandbox-exec` profile，Linux 用 bubblewrap，或者每个 thread 一个容器、只挂载工作空间；环境变量做白名单（不继承云凭证）。Docker 部署已经把 `/app` 和 `/workspace` 分开，是这条路的起点。
+- 代价：冷启动延迟、跨平台差异、开发体验变差。
+
+**S2 危险判定是正则**（`graph/permissions.py:49`）。`rm --recursive --force` 这类等价写法匹配不上，变量拼接、别名都能绕。
+
+- 改进：把命令解析成 AST（`bashlex` / tree-sitter-bash），按命令名和 flag 判定；**解析不了的命令一律升级到 `manual`**；再加一层「精确命令的允许清单」来降噪。
+- 代价：误报变多、要维护解析器；`bashlex` 只覆盖 shell 语法的一个子集。
+
+**S3 改过的命令不复查。** 用户在审批卡片上把 `rm -rf x` 改成 `rm -rf /`，直接执行。
+
+- 改进：恢复时对改过的参数重跑危险判定，命中就二次挂起。
+- 代价：多一次打断；需要继承框架的 HITL 中间件做自定义。
+
+**S4 两条「工作空间之外」的路由保护不足。** `/user-skills/` 本意是只读入口，但 `FilesystemBackend` 没有只读开关，agent 能改全局 skill（影响未来所有会话）却不过 HITL；`/user-memory/` 覆盖整个 `~/.scode/`。另外 agent 能读到工作空间里的任何文件，包括 `conf/config.toml` 里的 api_key（如果拿仓库本身当工作空间）。
+
+- 改进：给这两条路由包一层只读 backend（覆写写方法抛错）；密钥不落在工作空间里，走环境变量或 keyring；开跑前校验工作空间不包含后端仓库和 `conf/`。
+- 代价：只读包装要兼容框架的写路径；校验会让「把仓库本身当工作空间」这种用法失效。
+
+**S5 没有认证，也没有多用户。** 后端只监听 `127.0.0.1` 是唯一的防线，本机任何进程、浏览器里的任何页面都能打到 2024 端口，让它执行命令。
+
+- 改进：加 token header（这也是 SSE 用 fetch 不用 `EventSource` 的原因之一）；校验 `Origin`（防 DNS rebinding 一类的浏览器侧请求）；按用户隔离工作空间、记忆、会话。
+- 代价：单机单用户场景下是额外负担，但这台机器一旦变成「局域网内可访问」就是硬需求。
+
+**S6 MCP 的「只读」是弱保证，提示词注入没有系统性防护。** 只读判定靠工具自报的 `readOnlyHint`（`graph/permissions.py:353`）；MCP 工具描述、网页内容、工作空间里的文件都会进上下文，没有任何「这是数据、不是指令」的边界。
+
+- 改进：按 annotation 加人工标注的逐工具策略；工具输出当作不可信数据（分隔 + 标注来源）；高风险动作（写记忆、执行命令）无论指令从哪来都过 HITL——这一条项目已经做了，是现有的兜底。
+- 代价：逐工具标注很费人工；注入检测目前没有可靠的办法，只能靠缩小 blast radius。
+
+### 4.2 工程质量
+
+**E1 没有测试、没有 CI。** 验证靠手工步骤和真实模型抓证据。
+
+- 为什么是问题：中间件顺序、`.name` 合并、contextvar 传递这些约束全靠人记，框架一升级就可能静默失效。
+- 改进（按性价比排序）：
+  1. **纯函数单测**：`is_dangerous_command`、`parse_answers`、`assign_ids`、前缀剥除、前端归一化器——都是纯函数，最好测。
+  2. **图的形状断言**（构建期）：工具列表里 `write_todos` 恰好一个、压缩中间件恰好一份、fork 子 agent 规格里一定有禁用实例、中间件顺序符合预期。成本最低，对框架升级的防护最强。
+  3. **fake 模型的端到端脚本**：用一个按脚本返回工具调用的 `BaseChatModel`，在真实图上跑通「ask_user 挂起 → 恢复」「HITL 挂起 → 恢复」「`/goal` 三轮」「压缩后清单还在」，重点测挂起恢复的幂等性。
+  4. **前端 vitest**：`events.ts` 是纯函数模块，双流去重逻辑非常适合单测。
+- 代价：fake 模型要跟着框架的消息格式走。
+
+**E2 依赖框架的私有模块和隐式约定。** 框架还在 0.x，依赖写的是 `>=`，行为靠读源码摸出来。
+
+- 改进：锁版本；把所有「问框架要名字」的代码集中到一个模块，在 import 时断言；配合 E1-2 的形状断言，升级框架时能第一时间发现变化。
+
+**E3 文档已经滞后。** `docs/backend/backend.md` 的 §1.3 和 §6 还写着「TodoList 未接线」「清单同步仅 mock」，但代码里任务清单已经接上了；27 条硬约束靠人记。
+
+- 改进：约束变成断言（见上）；后端文档跟代码同一个 commit 更新；面试时这件事可以直接讲成「我怎么发现知识会烂、怎么防止」。
+
+### 4.3 可靠性与成本
+
+**R1 双流去重依赖前缀匹配**（`web/src/api/events.ts:376`）。快照之间不是前缀关系时（供应商改写、content blocks 重排、文本和思考交错），增量会被丢。
+
+- 改进：后端用 LangGraph 的 `stream_writer` 发显式的 `text_delta` / `thinking_delta` 事件，前端回到单一事件源；短期先把归一化器抽出来做单测，把已知形状钉死。
+
+**R2 断线恢复的主路径是轮询**（`web/src/store/conversationStore.ts:500`）。1.2 秒拉一次 state，10 分钟超时；长任务超过 10 分钟就只剩「请刷新」。
+
+- 改进：重连时优先走 `joinRunStream()`（`web/src/api/run.ts:440`）接上原流，轮询只作兜底。
+
+**R3 没有运行预算。** `on_disconnect: "continue"` 让用户关掉页面后 run 继续跑到完；没有最大步数、token 预算、空闲超时。
+
+- 改进：加最大步数、单次 run 的 token 预算、空闲超时；「继续跑」做成用户可选项。
+
+**R4 重复失败拦截只按同签名**（`graph/repeated_calls.py:22`）。参数略有不同的死循环抓不到。
+
+- 改进：状态指纹去重（连续几轮「读同一批文件、写同一批文件」）、每轮工具调用数上限。
+
+**R5 模型切换的两个小问题。** `_select_model()` 每次调用都重新读配置、重建模型实例（`graph/model_switch.py:64`）；选了不存在的模型会静默退回默认模型，界面上看不出来。
+
+- 改进：按（spec, 配置文件 mtime）缓存实例；切换失败时给前端发显式的 fallback 事件。
+
+**R6 错误被平台屏蔽。** 平台把异常包成 `An internal error occurred`，前端只能把 `error` 和 `message` 拼起来（`web/src/api/events.ts:577`）。
+
+- 改进：后端在中间件层捕获异常，经 `stream_writer` 发结构化的 error 事件（code、stage、tool、建议），前端按 code 给可操作的提示。
+
+**R7 前端状态层偏重。** `conversationStore.ts` 1441 行，线程、运行、挂起、恢复都挤在一个 store 里；`strict` 没开。
+
+- 改进：按领域拆 slice（threads / run / interrupts / recovery）；先开 `strictNullChecks`，再逐步开 `strict`。
+
+### 4.4 Agent 能力与上下文工程
+
+**C1 长期记忆是「只增不减」的平面文件。** `edit_file` 追加，老的、错的条目一直在；8000 字上限只管注入、不管磁盘；记忆面板和 agent 同时改会互相覆盖；同一会话里读到的永远是开场那份。
+
+- 改进：会话结束后用便宜模型做一次整理（去重、合并、淘汰过期）；文件按类型分区（项目约定 / 用户偏好 / 踩坑记录），按需注入；写入加 mtime 乐观锁。
+- 什么时候上检索：记忆量大到塞不进上下文再上。现在全量进 prompt 能吃缓存，向量检索反而破坏缓存前缀。
+
+**C2 压缩策略是单段、有损、阈值固定。** 摘要阈值按启动时模型的窗口算（`graph/compaction.py:360`），切到小窗口模型会触发偏晚；旧消息落进 `.scode/conversation_history/`，之后全靠模型主动读。
+
+- 改进：运行期按 `request.model` 重算阈值；分层摘要（最近 N 条原文 + 累积摘要 + 可回读的详细记录）；压缩后做任务成功率的回归。
+
+**C3 子 agent 的过程不是流式的。** 只有整轮结束后才能看到 transcript（`graph/subagent_trace.py:120`），长任务里子 agent 会「沉默」很久。
+
+- 改进：自己实现 `task` 工具，用 `astream`（开 `subgraphs`）流式转发；或者把子 agent 提升成一等图节点，换来可流式、可取消、可恢复。
+- 代价：失去框架 `task` 的便利，要自己处理父子上下文和并发。
+
+**C4 验收环节偏弱。** grader 只读 transcript 打分，不会真的跑命令验证；模型固定为启动模型（`graph/agent.py:63`）；结果只以反馈消息回到对话，前端没有专门的验收面板；迭代上限用尽后的收尾行为没有对用户显式交代。
+
+- 改进：给 grader 只读工具（读文件、跑测试）做「可执行验收」；每条标准独立判定并给出证据；验收结果走状态通道给前端出面板；超限时明确告诉用户「未通过」而不是把最后一版当成完成。
+
+**C5 任务清单是软约束。** 模型可以不写、也可以乱标完成；镜像文件按工作空间粒度，两个会话互相覆盖（`graph/todo.py:23`）。
+
+- 改进：多步任务没有清单时在 `before_model` 提醒；「进行中 → 完成」的状态变化要带证据（比如测试命令的返回）；镜像按 thread 分文件，提供「继续上次任务」的入口。
+
+**C6 prompt 缓存依赖协议和块序。** 缓存断点只在 anthropic 协议下生效；技能块因为框架的槽位规则落在断点之外（`graph/agent.py:119`）。
+
+- 改进：用 `examples/dump_prompt.py` 加一个「前缀稳定性」检查，改提示词后确认静态前缀没变；动态内容（清单、工作空间路径）尽量往消息里放而不是系统提示词。
+
+**C7 没有 git 集成，改坏了没法一键回滚。** agent 直接改工作区，回滚靠 agent 自己再改一遍。
+
+- 改进：每次 run 前自动开分支或用 `git worktree` 隔离，用户审完 diff 再合并；配合 checkpoint 做时间旅行。对 code agent 来说这是最值钱的功能之一。
+
+**C8 没有效果评估。** 「改了提示词有没有变好」全凭感觉。
+
+- 改进：10-20 个真实仓库任务 + 验收脚本的小任务集，报 pass@1 和平均步数；`/goal` 的 rubric 可以直接复用成自动验收。
+
+### 4.5 如果继续做，优先级怎么排
+
+| 优先级 | 做什么 | 理由 |
+|---|---|---|
+| P0 | 图的形状断言 + fake 模型的挂起恢复测试（E1） | 后面每一步改动都需要它兜底 |
+| P0 | 只读包装 + 开跑前的工作空间校验（S4） | 改动小，堵的是「影响未来所有会话」的口子 |
+| P1 | AST 化的危险判定 + 解析不了就升级（S2） | `normal` 档从「降噪」变成「能兜住大部分」 |
+| P1 | 结构化错误通道 + 运行预算（R3、R6） | 直接决定长任务能不能用 |
+| P1 | 可执行验收（C4） | 把已有的 `/goal` 闭环做实 |
+| P2 | git 隔离（C7） | 产品层面的核心竞争力 |
+| P2 | 显式增量事件替换双流去重（R1） | 前端最大的不确定性来源 |
+| P3 | 沙箱化（S1）、认证与多用户（S5） | 从单机工具走向多人服务的前提 |
+
+---
+
+## 5. 踩坑速查
+
+面试里被问「踩过什么坑」时，从这里挑三个讲——每个都有现象、根因、解法。
+
+| 坑 | 现象 | 根因 | 解法 |
 |---|---|---|---|
-| **窗口内压缩** | `SummarizationMiddleware` 子类 | 历史太长，超阈值自动摘要 | `graph/compaction.py` |
-| **长期记忆** | `MemoryMiddleware` 子类 | 跨会话的事实、偏好 | `graph/memory.py` |
-| **能力注入** | `SkillsMiddleware` 子类 | 按需加载的领域流程 | `graph/skills.py` |
-| **产物落盘** | `artifacts_root` | 超大工具结果不占窗口 | `graph/backend.py:35` |
-
-#### 2.2.1 压缩（窗口内）
-
-**继承框架的 `SummarizationMiddleware`，但改了三处：**
-
-1. **`.name` 必须报成框架自带那一份的公开别名**（`compaction.py:39`）。deepagents 按中间件 `.name` 合并：名字撞上已有槽位就**原地替换**，不撞就**多挂一份**。不覆盖的话就是两份摘要中间件同时跑——重复压缩、互相打架。
-
-   这里的坑很典型：框架把这个别名同时写在 `name` property 和 `serialized_name` ClassVar 上，但**直接 `return SummarizationMiddleware.name` 拿到的是 property 对象本身，不是字符串**，合并键永远不相等 → 静默变成两份。所以取的是 `serialized_name`。
-
-   而且这个别名**是从框架那里问出来的，不是写死的字面量**——框架升级改了公开别名，这里跟着变。
-
-2. **用 `summarizer=` 接管摘要调用**（`compaction.py:191`）。原因：摘要也是一次模型调用。用户切了模型之后如果还烧旧供应商，压缩历史的钱花在了没人选的模型上。
-
-   实现上有个必须注意的点：**不能用 `RunnableLambda` 包同步函数**。框架调摘要有同步（`invoke`）和异步（`ainvoke`）两条路，`RunnableLambda` 会把同步函数丢进线程池执行，而 `get_config()` 依赖 contextvar，跨线程不一定拿得到 `configurable` → **静默退回默认模型**。所以自己实现了 `invoke` / `ainvoke` 两个方法，异步路径直接在当前任务里 await。
-
-3. **`/compaction` 强制压缩**（`compaction.py:180`）。但判断只看**最后一条用户消息**（`is_compaction_request`）——命令消息会留在对话里（模型要看到它才知道发生了什么），如果判断成"出现过就行"，下一轮会再压一次，历史被反复压缩。
-
-**被压缩的旧消息落到** `<工作空间>/.scode/conversation_history/`，agent 可以 `read_file` 读回来。
-
-**追问预案**：*"摘要用小模型还是大模型？"* → 用当前选中的模型，因为摘要是模型调用的一部分。*"压缩阈值怎么定的？"* → 用框架的 `compute_summarization_defaults(model)`，按模型的上下文窗口算；**不能自己拍脑袋定**，否则顶掉自带那份就等于悄悄改了压缩策略。
-
-#### 2.2.2 Skill（能力注入）
-
-skill 是"某个领域的专门流程、最佳实践和例子"，存成 `SKILL.md`。
-
-**两个作用域**：
-- 全局：`~/.scode/.agents/skills/`（固定路径，所有项目共用）
-- 项目级：`<工作空间>/.agents/skills/`（目录名是 `.agents` 不是 `.skills`）
-
-**关键设计**：两个源字符串都是**常量**（`skills.py:26`、`:35`），"项目级跟着工作空间走"靠的不是源字符串，而是主 backend 那个**运行期根目录**——`_WorkspaceCwdMixin.cwd` 是个 property（`backend.py:69`）。所以**同一个中间件实例能服务不同项目的对话**。
-
-这是本项目一个反复出现的模式：**图是单例，但工作空间是运行期参数**。整套设计都围绕这一点。
-
-**渐进式披露**：系统提示词里只列名字和说明，完整指令要模型自己 `read_file` 读（要带 `limit=1000`，默认 100 行太小）。用户勾选过的 skill 会被**钉进上下文**（`pinned_skills`），全文作为对话的一部分给模型。
-
-**一个容易踩的坑**（`skills.py:232`）：框架的跳过条件是"state 里已经有 `skills_metadata`"。换工作空间或换勾选时必须**把 `skills_metadata` 摘掉**逼它重读——否则拿 A 项目的 skill 去指导 B 项目的活。
-
-**同样必须顶掉而不是多挂一份**：`.name` 报成框架那一份的公开别名（从 `SkillsMiddleware.__name__` 问出来的）。两份 skill 中间件同时跑，会往系统提示词里塞**两块** skill 列表，模型看到重复条目。
-
-**另一个坑**：`create_deep_agent(skills=...)` **不能传**。传了之后 deepagents 会在 core 栈里挂一份自己的 SkillsMiddleware，我们的中间件只能"顶替"它——顶替保留的是 core 栈里的位置（tail，比记忆中间件更内层），skill 块就会跑到记忆块后面，记忆块就不再是系统提示词的最后一块了。不传的话我们的中间件落进自定义区（排在记忆前面），块序才对。
-
-#### 2.2.3 中间件顺序（中间件的顺序本身就是设计）
-
-`agent.py:115` 的顺序不是随便排的，每一条都有理由：
-
-```
-ChatModelSwitchMiddleware   ← 最外层：切换中间件要排在 prompt-caching / memory 之前
-WorkspaceMiddleware         ← 紧随其后：记忆中间件要用同一份缓存决定从哪个目录读记忆
-PermissionLevelMiddleware   ← 记档位进 state
-SubagentSessionBinder       ← 只改写 task 返回值里的一个键，跟顺序无关
-compaction
-build_compaction_tool_middleware
-build_skills_middleware      ← 排在记忆前面：记忆块要留在系统提示词最后一块（缓存断点落在那）
-build_memory_middleware      ← 最后一块 = 缓存断点位置
-RepeatedCallMiddleware      ← 只在工具调用路径上插一刀，跟顺序无关
-rubric                      ← 位置不敏感
-```
-
-**规则**：`middleware=` 里越靠前越外层。记忆块必须在最后，因为 prompt-caching 的断点落在那一块上。
+| 多挂了一份框架中间件 | 重复压缩 / 工具 schema 重名 | deepagents 按 `.name` 合并，子类拿不到公开别名 | 显式覆盖 `.name`，名字从框架问出来 |
+| fork 子 agent 模型被覆盖 | 子 agent 用的不是配置里的模型 | fork 继承父级全部中间件 | 塞同名禁用实例顶掉 |
+| `ask_user` 放进工具体 | 恢复后命令被执行两遍 | 工具节点整体重跑 | 挂到 `after_model`，那时工具一个都没执行 |
+| 摘要用错模型 | 切了模型，压缩仍用旧模型 | `RunnableLambda` 包同步函数被丢进线程池，contextvar 丢失 | 自己实现 `invoke` / `ainvoke` |
+| 压缩后清单消失 | 长任务里模型忘了自己的计划 | `write_todos` 的返回被折进摘要 | 清单从图状态取，经 contextvar 确定性地拼进摘要 |
+| 重复失败拦截越拦越多 | 拦一次之后每次都拦 | 拦截消息自己也是 error，被算进连续失败 | 按标记排除拦截消息和 HITL 拒绝 |
+| 删了 `.langgraph_api/` 后历史取不出来 | 会话列表空了 | thread 索引和 checkpoint 分两处存 | 两处都算持久状态 |
+| 端口被占 | 改了代码「没生效」 | `langgraph dev` 自动换端口，就绪检查打到旧服务 | 端口锁死 2024，绝不自动换 |
+| `rubric: null` 清掉验收标准 | 用户刚点完头，下一条消息验收就关了 | input 带这个键等于显式写状态 | 前端不送这个键 |
+| 审的是第一版、定稿是第二版 | `/goal` 用户看到的不一致 | 合成一个节点时挂起的返回值没写进状态 | 拆成两个 `before_agent` 中间件，回传 `criteria` |
+| 题目答案被覆盖 | 多选题只剩最后一题的答案 | 多个 `ask_user` 调用各自从 `q1` 编号 | 合并后跨调用重排 id |
+| 思考过程看不到 | 配了预算但没有 thinking 块 | MiniMax 带工具时要 `interleaved_thinking` | 在供应商的 `extra_body` 里配 |
+| 同一段话重复出现 | 流式文本被追加很多遍 | `messages` 是累计快照不是增量 | 自己按前缀算差 |
+| 换工作空间后记忆没变 | 记忆还是上一个项目的 | 框架按 state 缓存，不重读 | 换工作空间时摘掉 `memory_contents` 逼它重读 |
+| 容器起不来 | `ModuleNotFoundError` | `/app` 和 `/workspace` 合并 | 分开挂载 + editable 安装 |
+| SSE 在 nginx 后面被缓冲 | 输出一坨出来 | nginx 默认缓冲 | `proxy_buffering off` + 长超时 |
+| 子 agent 过程刷不出 | custom 事件父图收不到 | `task` 内部用 `invoke()`，不产生流 | 走自定义 state 通道 |
+| 子 agent 会话前端读不到 | state 里有、接口里没有 | 用了 `PrivateStateAttr` | 用普通键 |
 
 ---
 
-### 2.3 记忆系统：双作用域 + 写入拦截
+## 6. 高频追问
 
-**答题要点**：记忆系统我做了四件事，其中两件是"防翻车"的。
+**为什么不用现成的 agent 平台？**
+这个项目的目标是搞懂 agent 的内部机制——挂起恢复、权限、上下文管理这些平台都替你藏起来了。学习项目选「能看懂、能改」比选「开箱即用」重要。
 
-#### 2.3.1 双作用域
+**agent 安全你是怎么理解的？**
+边界必须做在工具层和挂起流程上，提示词不是边界——deepagents 自己的定位就是 trust the LLM。在这个项目里的具体体现是：只读子 agent 干脆不注册写工具、不给 shell；记忆写入必过 HITL；`normal` 档明确定位成过滤器。剩下的缺口（沙箱、认证）我清楚在哪，见 §4.1。
 
-| 作用域 | 路径 | 生命周期 |
-|---|---|---|
-| 项目级 | `<工作空间>/.scode-memory.md` | 只对这个项目有效 |
-| 用户级 | `~/.scode/memory.md` | 跨所有工作空间共用，**跟着你到每一个项目** |
+**如何评估一个 agent 的好坏？**
+任务完成率、人工确认次数、步数、成本四个维度。这个项目目前只有手工验证，评估集是我列的改进项里优先级很高的一条。
 
-注入顺序：用户级在前、项目级在后（`memory.py:308`）。框架按 sources 顺序拼接，后面的更靠后、冲突时优先被读到——**项目级更具体，理应压过用户级**。
+**如果要做多用户，从哪开始？**
+认证 → 按用户隔离工作空间和记忆 → 会话归属 → 每个用户独立的沙箱。最难的不是认证，是「不同用户的 agent 不能互相读到文件」，这就回到沙箱。
 
-#### 2.3.2 走 `middleware=` 而不是 `create_deep_agent(memory=...)`
+**成本怎么控？**
+现在只有 `on_disconnect: continue` 防半途而废。该加的是单次 run 的 token 预算和步数上限；另外 prompt 缓存、把子 agent 的模型配得比主 agent 便宜，这两点项目里已经在做。
 
-框架的 `memory=` 给的是它那份默认行为：英文通用模板、**不截断**、换工作空间不重读。三个都不合用，所以自己继承 `MemoryMiddleware` 改了四处：
+**最难的 bug 是哪个？**
+挑一个你真跑过的讲，推荐「审的是第一版、定稿是第二版」或「压缩后清单消失」——它们都涉及框架的执行模型（节点重跑、恢复值重放），能体现出你读了源码。
 
-1. **用本项目的中文模板** `_MEMORY_TEMPLATE`（`memory.py:62`）。框架那份英文模板还假设记忆文件一定存在（直接教模型用 `edit_file`），但本项目的记忆文件**可选、不会自动创建**——第一次得用 `write_file`，`edit_file` 对不存在的文件会直接报错。
-2. **8000 字上限**（`MEMORY_MAX_CHARS`）。框架把记忆文件**整个**读进系统提示词，**没有截断**。记忆是 agent 自己写的（`edit_file` 追加），会一直涨——实测一个 20 万字符的记忆文件会把系统提示词撑到 20 万字符，直接把上下文窗口顶爆，这一轮 run 就废了。超限时**保留头尾、中间省略**：头通常是 `write_file` 整体重写时整理过的核心约定，尾通常是 `edit_file` 追加的最新记录。截断只影响**注入提示词的内容**，磁盘上的文件不动。
-3. **换工作空间就重读**（`memory.py:241`）。框架只在 state 里没有 `memory_contents` 时读一次，不处理的话换目录后还会继续注入旧目录的记忆。
-4. **空记忆时不显示框架的英文 `(No memory loaded)`**——框架剥完 HTML 注释后认为是空的会显示这个占位符，我们这边要是还按原始内容判断，会出现"框架说没记忆、我们说有记忆"的自相矛盾。
-
-#### 2.3.3 写记忆要走人工确认（防翻车 #1）
-
-**这是唯一被 HITL 拦下的"影响未来所有会话"的写路径**。
-
-判据：**只看路径，纯字符串判断，不碰文件系统**（`permissions.py:218`）。
-
-为什么必须纯字符串：`when` 谓词跑在工具调用链上，而 `langgraph dev` 装了 **blockbuster**——事件循环里的同步 FS 调用（`os.stat` / `os.readlink`）会被拦下来，整个 run 挂掉。
-
-认这几种写法：
-- 虚拟路径 `/.scode-memory.md`（项目级）、`/user-memory/memory.md`（用户级）
-- 宿主绝对路径且文件名是 `.scode-memory.md`（软链形态、真实形态都认）
-- 用户级绝对路径精确等于 `$SCODE_HOME/memory.md`
-
-最后一条**不按文件名匹配**：`memory.md` 太通用，项目里随便一个 `memory.md` 都不该被当成用户级记忆。
-
-**档位**：`normal` 和 `manual` 都拦，`auto` 不拦（`auto` 的语义就是"不要打断我"）。记忆写入不像 `execute` 那样频繁，代价可以接受。
-
-**判据只看路径、不看内容**——内容每次调用都不一样，恢复时会给出不同答案，框架会直接抛 `ValueError`（decisions 数量对不上）。
-
-**为什么记忆写入必须拦**：代码写错了改掉就行；记忆写错了会一直影响后面每一个会话，用户级那条还会跟着你到每一个项目，而且**没人会知道它是什么时候、为什么写错的**。
-
-#### 2.3.4 已知缺口（防翻车 #2 的反面，主动交代）
-
-**全局 skill 目录同样"影响未来所有会话"，但没被拦**。原因在 `permissions.py:407` 的注释里写清楚了：`is_memory_path()` 只认 `/user-memory/memory.md` 这**一个**文件本身；`/user-skills/...`、`/user-memory/.agents/skills/...`、`/user-memory/` 下的其他文件都不在判定里。
-
-根因是 `FilesystemBackend` **没有只读开关**——`/user-skills/` 本来的意图是只读入口，但实际可写。
-
-**面试时主动说这一条，比被问出来强。** 它体现的是"我知道边界在哪"。
+**如果重做，你会改什么？**
+先写图的形状断言和 fake 模型测试，再动功能；一开始就把错误通道设计成结构化的；提示词的动态部分和静态部分分开。
 
 ---
 
-### 2.4 工具调用：backend 是安全边界
+## 7. 演示与准备建议
 
-**答题要点**：deepagents 是 "trust the LLM" 模型——**agent 不会自我约束**。所以边界必须在工具层/沙箱层强制执行，不能靠提示词。
+**能演示的功能（按顺序 5 分钟内走完）：**
 
-#### 2.4.1 工具集
+1. 选一个工作空间，发一条会改多个文件的任务——展示工具调用卡片、diff、清单侧栏。
+2. 触发一次 `normal` 档的危险命令确认——展示审批卡片和 `edit`。
+3. 发一条含糊的需求，让它调 `ask_user`——展示提问卡片和「让它自己决定」。
+4. 用 `/goal` 走一遍起草 → 打回 → 定稿。
+5. 让它调 `reviewer` 子 agent——展示子 agent 会话页。
+6. 刷新页面——展示挂起状态和清单都能恢复。
 
-`ls` / `read_file` / `write_file` / `edit_file` / `delete` / `glob` / `grep` / `execute` / `task`
+**面试前自己确认一遍的事（文档可能滞后）：**
 
-#### 2.4.2 backend 结构
-
-主 agent 用 `CompositeBackend`（`backend.py:123`）：
-- **default**：`WorkspaceShellBackend`（LocalShellBackend + 虚拟模式 + 继承环境变量）
-- **route `/user-memory/`** → `~/.scode/`
-- **route `/user-skills/`** → `~/.scode/.agents/skills/`
-- **`artifacts_root="/.scode"`**
-
-三个细节值得讲：
-
-1. **`inherit_env=True` 是必须的**。默认是空环境，PATH 是空的，`uv` / `python` / `node` 全都找不到。
-
-2. **`artifacts_root` 只有 `CompositeBackend` 认**（`backend.py:159`）。deepagents 会往 backend 里写三类东西：被压缩掉的对话历史（`/conversation_history/`）、超大的工具结果（`/large_tool_results/`）、二进制内容块（`/blobs/`）。默认落在工作空间根目录，也就是**直接落在用户的项目里冒出三个顶层目录**。收拢到 `/.scode/` 下：一个隐藏目录、一条 gitignore 规则，而且跟项目已有的 `.scode-memory.md` 命名一致。
-   - 连带后果：受限子 agent 的 backend 要**包一层没有路由的 CompositeBackend**，别改回裸 `FilesystemBackend`——裸的拿不到 `artifacts_root` 属性，产物会退回 `/` 根目录，跟主 agent 的落点分叉。
-
-3. **产物路径必须留在工作空间里**：agent 要能 `read_file` 把落盘的内容读回来（工具消息里就是这么告诉它的）。挪到工作空间外面的话路径出了 `virtual_mode` 的边界，eviction 就变成"存了但读不到"。
-
-#### 2.4.3 `cwd` 是 property，不是实例属性
-
-这是本项目最关键的一个技术手法（`backend.py:56`）。
-
-框架里所有路径解析都从 `self.cwd` 出发，所以改这一个属性就够：文件工具的路径、`execute` 的 shell cwd、glob/grep 的搜索根。
-
-```python
-class _WorkspaceCwdMixin:
-    @property
-    def cwd(self) -> Path:
-        return current_workspace()
-    @cwd.setter
-    def cwd(self, value: Path) -> None:
-        """父类构造时会给 cwd 赋值，这里忽略。"""
-```
-
-属性查找时**类上的数据描述符优先于实例 `__dict__`**，所以父类 `__init__` 里那句 `self.cwd = ...` 会落到下面的 setter（被忽略），而每次读取拿到的都是当前运行的工作空间。
-
-**一句话总结**：图是单例，但工作空间是运行期参数。整套设计都围绕这一点——backend、记忆、skill、权限判据、MCP 工具的挂载点，全都跟着它走。
-
-#### 2.4.4 `_resolve_path` 的前缀剥离（一个不报错的 bug）
-
-`backend.py:82`：模型看到系统提示词里的**绝对路径**之后，有时会把绝对路径直接传给文件工具（`/Users/me/proj/src/x.py`）。框架会把它当虚拟路径处理，于是文件落到 `<工作空间>/Users/me/proj/src/x.py` 这种奇怪的地方，**而且不报错**。
-
-解法是把"以工作空间绝对路径开头"的写法先剥掉前缀。
-
-**要对着两种路径形态剥**（`workspace.py:73`）：
-- `resolved`：真实路径（软链已展开）——文件系统工具的根目录用这个
-- `given`：用户给的那条（`~` 展开、`./..` 归一化，但不展开软链）
-
-为什么两种都要：macOS 上 `/tmp` 是软链（真实路径 `/private/tmp`）。用户打的是 `/tmp/proj` 而工作空间根是 `/private/tmp/proj` 时，只拿 `resolved` 去比，`relative_to` 直接失配 → 前缀剥不掉 → 文件落进嵌套目录，还不报错。
-
-**代码锚点**：`graph/backend.py:82`、`graph/workspace.py:73`、`graph/workspace.py:112`。
+- 当前用的模型和供应商、思考配置是否生效。
+- §4 里每条不足的锚点是否还在——行号会漂，讲之前用符号名定位一次。
+- 别背没验证过的数字。被追问时说「这个我当时没量过，我的判断是……」，比编一个数字强。
 
 ---
 
-### 2.5 HITL：四个容易做错的地方
+## 8. 锚点索引
 
-**答题要点**：HITL 是这个项目安全设计的核心，也是我踩坑最多的地方。四个坑：判据不能信客户端、决定数量必须匹配、不同工具该给的决定类型不同、以及"换个工具就绕过了确认"。
-
-#### 2.5.1 三档权限
-
-| 档位 | `execute` | `delete` | 写记忆 | 非只读 MCP 工具 |
-|---|---|---|---|---|
-| `auto` | 不拦 | 不拦 | 不拦 | 不拦 |
-| `normal` | 只拦命中危险模式的 | 不拦 | **拦** | 不拦 |
-| `manual` | 每条都拦 | 拦 | **拦** | 拦 |
-
-**危险模式是一张正则表**（`permissions.py:49`），15 条，每条带一句人话说明，前端确认卡片直接展示，用户不用猜为什么被拦：
-
-`rm -rf` / `dd if=` / `mkfs` / fork 炸弹 / `shutdown` / `sudo` / `chmod 777` / `chown root` / `git push --force` / `git reset --hard` / `git clean -f` / `curl | sh` / 写系统目录 / `kill -9` / `history -c`。
-
-其中"写系统目录"那条有个反例处理值得讲（`permissions.py:64`）：`2>/dev/null` 这种丢弃输出的写法满地都是，**不能算"写入系统目录"**——否则几乎每条命令都会被拦，拦截就失去意义了。所以用了负向断言排除 `/null` `/stdout` `/stderr` `/fd`。
-
-#### 2.5.2 坑 #1：判据不能信客户端回传的值
-
-框架的 `when` 谓词在**恢复时会再跑一次**，且要求给出同样的答案。
-
-如果档位只从 `configurable` 读，恢复时客户端回传的值一变，结论就变——批准后变成"这条命令要拦"，就永远批不掉了。
-
-**解法：档位记进图状态**（`permissions.py:76`）。`PermissionLevelMiddleware.before_agent` 把档位写进 `scode_permission_level`（`PrivateStateAttr`，不进输出 state 但进 checkpoint），`when` 谓词**优先读 state**，读不到才退回运行配置。
-
-恢复时 `before_agent` 不会重跑（实测），state 里留的就是发起那轮运行时的那一档。
-
-**子 agent 也要挂这个中间件**——子 agent 的 `when` 谓词读的是**子 agent 的** state，不是父图的。
-
-#### 2.5.3 坑 #2：决定数量必须匹配
-
-恢复时请求体带 `command.resume.decisions`，**个数必须和挂起时的 `action_requests` 一样多**。框架在 `HumanInTheLoopMiddleware.after_model` 里校验，对不上直接抛：
-
-```
-Number of human decisions (N) does not match number of hanging tool calls (M)
-```
-
-整个运行报错。所以前端收的是**数组**，不是单个决定（`web/src/api/run.ts:153`）。
-
-**框架的 reject 理由字段叫 `message`，不叫 `feedback`。**
-
-**恢复时必须原样带回去的还有三样**：`context.permissions`、`context.model`、`context.skills`。理由都是同一个——它们是**任务级参数**，任务参数变了就等于换了个任务。恢复的那一轮不该跟批准前不是同一组参数（`web/src/api/run.ts:140-152`）。
-
-#### 2.5.4 坑 #3：不同工具给不同的决定类型
-
-不是所有工具都给 `edit`（改后再执行）：
-
-- `execute` **允许** `edit`：用户可以在确认卡片上把命令改完再执行，不用"拒绝 → 模型重写 → 再问"地绕一圈。**改完的命令不会再过一遍危险模式判定**——那是用户自己敲的，他比你清楚。
-- `delete` / MCP 工具 **不给** `edit`：参数结构由服务器定义，改错一个字段可能比拒绝更糟。要改就让模型重发一次，顺便再过一遍 schema 校验。
-- 写记忆 **不给** `edit`：前端能改的只是 `file_path`（路径），改路径不等于改内容——用户改完路径，写进去的还是原来那段内容，**纯误导**。
-
-#### 2.5.5 坑 #4：`delete` 也要拦
-
-`delete` 删目录是**递归**的（框架工具说明写得很清楚），跟 `rm -rf` 等价。但 `delete` 是文件工具、**不走 `execute`**，光拦 `execute` 的话，模型换个工具就把确认绕过去了——"危险操作走人工确认"这个承诺就漏了。
-
-#### 2.5.6 一个必须说清的安全姿态
-
-**`normal` 档只是正则过滤器，不是安全边界**。要确定性就切 `manual`。
-
-而且——**shell 本身仍能绕过文件工具的权限**。框架的硬限制：backend 支持命令执行时，`FilesystemMiddleware` **不接受 `permissions`**（shell 能绕过任何文件权限）。所以声明了 `permissions` 的子 agent 必须换成**无 shell 的 backend**（`graph/backend.py:159`），并且**不继承 MCP 工具**——MCP 工具完全不经过那层，继承过来等于给了它另一条写路径（`graph/subagent_policy.py:93`）。
-
-**子 agent 的三条策略**（`graph/subagent_policy.py:55`）：
-1. **继承父级的 `interrupt_on`**。框架的默认语义是"子 agent 规格里写了 `interrupt_on` 就整体替换父级的"——`fixer` 声明了 `write_file`/`edit_file` 的确认之后，`execute` 的人工确认就静默没了。这里显式合并（规格里同名的键优先）。
-2. **每个子 agent 挂一份 `PermissionLevelMiddleware`**。
-3. **声明了 `permissions` 的子 agent**：摘掉 `permissions`、清空 MCP 工具、换成无 shell 的 `FilesystemMiddleware`。
-
-顺带把 `mode="interrupt"` 的权限规则翻译成 `interrupt_on`（框架的 `FilesystemMiddleware` 自己不认 HITL）。这个翻译依赖框架的**私有模块** `deepagents.middleware._fs_interrupt`——没有公开入口，所以 import 失败时**不能静默降级**：权限该拦没拦是安全问题，必须让加载直接失败（`subagent_policy.py:144`）。
-
-**代码锚点**：`graph/permissions.py`、`graph/subagent_policy.py`、`graph/backend.py:159`。
-
----
-
-## 3. 流式输出与前后端协议
-
-### 3.1 为什么手写 SSE，不用 EventSource
-
-**这是已定事项，不是我的偏好**（`AGENTS.md` 第 7 条）：**EventSource 不支持自定义 header**。生产环境大概率要给 `/runs/stream` 带鉴权，而原生 `EventSource` 只能靠 URL query 或 cookie 传 token——URL 里的 token 会进访问日志。
-
-所以用 `fetch` + `ReadableStream` 手写解析（`web/src/api/sse.ts`）。
-
-**手写解析器的关键点**：一条事件**完全可能横跨两个网络 chunk**，所以解析器必须持有跨块状态，不能是纯函数。`SseParser` 持有 `buffer` + `pending` 两个状态。
-
-另外处理了：CRLF/单独 CR 的换行风格统一、多字节字符跨 chunk 的解码残余（`decoder.decode(value, { stream: true })` + 结束后再 `decoder.decode()` 补残余）。
-
-### 3.2 双流订阅与去重
-
-**同时订阅两档**（`web/src/api/run.ts:66`）：
-
-| 档位 | 粒度 | 给什么 |
-|---|---|---|
-| `updates` | 节点级，**节点跑完才推一次** | 工具调用、工具结果、人工确认、todo、子 agent 会话 |
-| `messages` | 模型层流 | 实时文本和思考 |
-
-只订阅 `updates` 的话，用户看到的是"卡了 30 秒然后突然刷出全部内容"——没有过程感。
-
-**但两档会重复同一段文本**，而且——**`messages` 给的是累计快照，不是增量**。这是本项目踩得比较实的一个坑。
-
-归一化层（`web/src/api/events.ts:246`）自己算差：
-
-```ts
-if (text.length > liveText.length && text.startsWith(liveText)) {
-  const delta = text.slice(liveText.length)
-  liveText = text
-  out.push({ type: 'token', text: delta })
-}
-```
-
-用 `startsWith` 判断是因为平台偶尔会重发同一份内容，靠这个避免重复追加。
-
-**去重策略是分层的**：
-- `sawLiveText`：本回合的文本已经从 `messages` 流实时发过了 → `updates` 里就不再发一遍
-- `sawExplicitMessages`：收到过显式语义事件 → 不再从原生事件推导同类数据
-- `seenToolCalls`：按 tool call id 去重
-
-**回合边界要重置**（`events.ts:363`）：节点跑完意味着这一回合的模型输出完整落地了，下一回合的流式快照要从头算，否则增量会跟上一回合的尾巴接上。
-
-### 3.3 断线重连：三级降级
-
-**这是本项目前端最复杂的一块**，三层：
-
-```
-第 1 级：joinRunStream
-   网络断了 → 拿 runId 重新 GET /threads/{id}/runs/{runId}/stream
-   ⚠️ 平台 join_stream 只推「接上之后」产生的事件，断线前已产出的内容不补发
-   → 所以接回来结束后，必须以 GET /threads/{id}/state 为准刷新
-
-第 2 级：startRecoveryPolling
-   join 回来的流也断了 → 退回轮询 GET /threads/{id}/state
-   1200ms 一次，最多等 10 分钟
-   state 里有 interrupts → 呈现确认卡片
-   state.next 为空 → run 结束了，用 state 里的消息覆盖 UI
-
-第 3 级：判定 run 是否还活着
-   每 5 轮（6 秒）问一次 GET /threads/{id}/runs
-   后端重启会丢掉 inmem 队列里的运行 → state.next 可能永远不为空
-   → 不能一直等到超时，确认 run 死了就收尾并提示"上次运行已中断"
-```
-
-**关键设计：后端 `on_disconnect: "continue"`**（`web/src/api/run.ts:102`）。浏览器断开后让后端继续跑完，避免半途中断留下脏状态——反正有 checkpoint，恢复时能从状态里接着看。
-
-**前端状态管理上有个坑**（`conversationStore.ts:37`）：轮询恢复用一个**代号**（`recoveryGeneration`）控制退出。切线程 / 用户取消 / 又开始新运行后，旧循环看到代号变了就退出。否则旧轮询会打到已删除的 thread 上，或者把旧线程的结果塞进当前 UI。
-
-**为什么 join 结束后还要以 state 为准刷新**（`conversationStore.ts:667`）：join_stream 不补发断线前的内容，本地流式结果不全，必须用 `/state` 里的完整消息历史对齐。
-
-**代码锚点**：`web/src/api/run.ts:335`、`web/src/store/conversationStore.ts:324`。
-
-### 3.4 并发控制
-
-**前端侧**（`conversationStore.ts:873`）：
-
-```ts
-if (!text || state.isGenerating) return          // 同一线程只允许一个 run 在跑
-if (state.pendingApproval) {                     // 有待确认的操作时不允许再发
-  set({ error: '请先批准或拒绝待确认的操作' })
-  return
-}
-```
-
-**取消要做两件事**（`web/src/api/run.ts:198`）：
-1. `controller.abort()` 断掉本地 SSE 连接（立刻恢复 UI）
-2. 拿到 run_id 后通知后端真正中止（`POST /runs/{id}/cancel`）
-
-只做第 1 步的话，**后端会继续跑完这次 run，白烧 token**。
-
-还有一处容易漏：`cancel` 里必须**主动补一次 `onEnd()`**——abort 之后循环和 catch 都会被 `settled` 短路，不补的话 UI 会一直卡在"生成中"。
-
-**取消函数不放进 state**（`conversationStore.ts:34`）：`cancelCurrentRun` 是模块级变量——它不是数据，进 state 会白白触发渲染。
-
-**后端侧**：
-- 子 agent 可以并行委派，互不依赖的子任务一次派出多个
-- MCP 工具调用：每个服务器一条长会话，**同服务器调用串行**（`graph/mcp.py`），不同服务器之间可以并发
-- MCP 加载：建图时**逐个服务器并行加载**，单服务器 12 秒预算，加载失败只少它那几个工具，不让后端起不来
-
-### 3.5 成本控制
-
-| 手段 | 位置 | 说明 |
-|---|---|---|
-| **上下文压缩** | `graph/compaction.py` | 超阈值自动摘要，旧消息落盘 |
-| **摘要用当前选中模型** | `compaction.py:191` | 切了模型还烧旧供应商是纯浪费 |
-| **记忆 8000 字上限** | `graph/memory.py:36` | 防止记忆文件涨爆窗口 |
-| **超大工具结果落盘** | `graph/backend.py:35` | `large_tool_results/`，工具消息里给路径，agent 需要时再读 |
-| **prompt caching** | `graph/memory.py:314` | 记忆块加缓存断点，记忆内容变了也不会打穿整个前缀缓存（断点只对 ChatAnthropic 生效，换 openai 协议会静默失效） |
-| **模型实例缓存** | `config/model.py:40` | 按 (protocol, model_id, base_url, api_key, budget, extra_body) 缓存，键里带 api_key，改 key 后缓存自然失效 |
-| **取消即中止** | `web/src/api/run.ts:198` | 前端取消 → 后端 cancel，不白烧 |
-| **重复调用拦截** | `graph/repeated_calls.py` | 同一个 tool 用同一组参数连续失败 3 次就不再执行 |
-| **子 agent 隔离** | `graph/subagent_policy.py` | 探索性的活在子 agent 的上下文里烧，不占主 agent 的窗口 |
-
-**重复调用拦截的设计值得单独讲**（`repeated_calls.py`）：
-
-- **签名** = tool 名 + 参数排序后的 JSON。`sort_keys=True` 是关键——参数顺序不同但内容相同的调用必须是同一个签名，否则模型把 `{"a":1,"b":2}` 改成 `{"b":2,"a":1}` 就能绕过去。
-- **只数连续**：从消息尾巴往前数，连续的同签名 error 才算，中间隔了别的调用或一次成功就清零。模型失败之后换个参数再试是正常行为，不能因为"它最近失败过"就拦下来。
-- **两种 error 不计入**：HITL 拒绝（用户的决策，不是模型重试失败）和**本中间件自己发的拦截消息**。后者是个真实踩过的坑——拦截消息也是 `status="error"`，如果不排除，**拦截消息会把自己算成一次失败，计数越滚越大**（实测：拦一次之后每次都拦，而且提示里的次数会一直涨）。所以拦截消息的标记**必须放在开头**，判定时靠前缀认出。
-- **返回消息而不是抛异常**：抛异常会中断整轮运行，但模型可能只需要换个参数就能过。返回一条错误消息让它自己调整更温和。
-
-**代码锚点**：`graph/repeated_calls.py:112`、`web/src/api/run.ts:198`、`config/model.py:40`。
-
----
-
-## 4. 架构深挖
-
-### 4.1 为什么用 LangGraph（而不是自己撸 ReAct 循环）
-
-**答题要点**：我把这个问题拆成"LangGraph 给了什么"和"我为什么在某些地方还是要自己写"。只说前者是背诵，说清后者才是工程判断。
-
-#### LangGraph 给的
-
-1. **持久化与断点续跑**。checkpoint 存的是**完整的图状态**，不只是消息历史。这意味着中断时挂起的不是一个"等回答的函数调用"，而是整张图的状态——恢复时图从挂起点继续往下跑。这对 HITL 是刚需。
-2. **中断/恢复原语**。`interrupt()` / `Command(resume=...)` 是图级别的，不是函数调用级别的。
-3. **流式协议**。`stream_mode` 的 `updates` / `messages` / `values` / `events` 四档，各有各的粒度。
-4. **状态归约器**。图状态字段可以带自定义 reducer（本项目用它合并子 agent 会话，`graph/subagent_trace.py:78`）。
-5. **`context_schema`**。运行期参数有类型、可校验、不落进 `configurable` 那个无类型字典。
-
-#### 为什么在某些地方还是要自己写
-
-**框架 0.x，迭代很快，不能假设框架会给你想要的东西**。本项目里几乎每个核心能力都是"继承框架的实现 + 改几个关键点"：
-
-| 能力 | 框架默认 | 本项目改了什么 |
-|---|---|---|
-| 压缩 | 英文提示词、摘要用建图时的模型 | 中文流程、摘要用当前选中模型、`/compaction` 强制压缩 |
-| 记忆 | 英文模板、不截断、换工作空间不重读 | 中文模板、8000 字上限、换工作空间重读 |
-| skill | 源在建图时定死 | 项目级跟运行期工作空间走、用户勾选的钉进上下文 |
-| 权限 | 只能靠 `permissions`（且 shell backend 下直接拒绝） | 三档位、危险模式正则表、写记忆也拦 |
-| 后端 | 固定根目录 | 根目录是运行期 property |
-
-**具体的"框架坑"要能举例**（这些是面试里最能体现"真的踩过"的部分）：
-
-- **中间件按 `.name` 合并**，撞名原地替换、不撞就多挂一份。要顶掉框架自带的那份，就必须让 `.name` 报成它的公开别名。
-- **取框架的公开别名不能用 `ClassName.name`**——那是 property，拿到的是 property 对象不是字符串，合并键永远不相等，静默变成两份中间件同时跑。要用 `serialized_name` 这个 ClassVar。
-- **`RunnableLambda` 包同步函数会破坏 contextvar 传播**——跨线程拿不到 `configurable`，静默退回默认模型。
-- **`langgraph dev` 装了 blockbuster**——事件循环里的同步 FS 调用会被拦下来抛 BlockingError，整个 run 挂掉。所以 `when` 谓词必须纯字符串判断，路径解析必须 `asyncio.to_thread`。
-- **平台会把 run 的 `context` 镜像进 `configurable`**——所以拿不到 Runtime 的地方（摘要路径）还能读到任务参数。
-
-**代码锚点**：`graph/compaction.py:39`、`graph/permissions.py:218`、`graph/workspace.py:292`、`graph/model_switch.py:45`。
-
-### 4.2 SQLite 持久化：两份状态，缺一不可
-
-**这是个容易答错的题**，因为"持久化"在本项目里**分两处**。
-
-#### 配置
-
-`stupid_code/langgraph.json`：
-
-```json
-{
-  "dependencies": ["."],
-  "graphs": { "code_agent": "./graph/agent.py:graph" },
-  "http": { "app": "./admin/app.py:app" },
-  "checkpointer": { "path": "./graph/persistence.py:checkpointer" },
-  "store": { "path": "./graph/persistence.py:store" }
-}
-```
-
-**四个 path 写死**：挪了要同步改，否则启动找不到模块。
-
-#### checkpoint + store → 同一个 SQLite
-
-`graph/persistence.py`：
-
-```python
-async with AsyncSqliteSaver.from_conn_string(DB_PATH) as saver:
-    yield saver
-async with AsyncSqliteStore.from_conn_string(DB_PATH) as s:
-    yield s
-```
-
-- **必须用异步版本**：`langgraph_api` 的运行时全部走 `aput`/`aget_tuple` 等异步方法，同步 `SqliteSaver` 的异步方法会抛 `NotImplementedError`。
-- **不要加 `sqlite:///` 前缀**：底层连接直接收 conn_string，传文件路径即可。
-- **路径与启动 CWD 解耦**：放在包根的 `data/` 下，用 `__file__` 定位。
-
-#### thread 索引在另一个地方（关键）
-
-**`.langgraph_api/` 目录要留着，别删**。里面的 `.langgraph_ops.pckl` 是 **thread 索引**——会话列表的来源。
-
-checkpoint 归 SQLite 管，但**删掉 ops 索引后平台重启就认不出已有 thread**，历史数据躺在 `langgraph.db` 里取不出来。
-
-**持久状态分两处，缺一不可**：
-- `stupid_code/data/langgraph.db` → checkpoint（线程状态快照）+ store（长期记忆/向量索引）
-- `.langgraph_api/.langgraph_ops.pckl` → thread 索引
-
-#### 另一个持久化陷阱
-
-**`create_deep_agent()` 不能传 `checkpointer`**（`store` 同理，平台是同一处判定）——`langgraph dev` 会直接抛 ValueError。持久化由平台自动处理，在 `langgraph.json` 里配。
-
-#### 设计取舍
-
-**为什么用 SQLite 而不是 Postgres**：单机工具，checkpoint 和 store 放同一个文件便于查看和备份。代价是并发写入能力有限——但后端本来就只监听 `127.0.0.1`，是单人使用场景。
-
-**代码锚点**：`stupid_code/graph/persistence.py`、`stupid_code/langgraph.json`。
-
-### 4.3 模型热切换：换 `request.model`，不重建图
-
-**答题要点**：热切换有三条约束，违反任何一条都会静默出错。
-
-#### 实现
-
-`graph/model_switch.py`。前端每次 run 在 `context.model` 里送 `供应商名:模型名`，中间件在**每次模型调用前**重新读 `conf/config.toml`，用 `request.override(model=...)` 换掉 `request.model`。
-
-框架最终拿 `request.model.bind_tools(...)` 发请求，所以**换的是真的**。
-
-**为什么每次调用都重新读配置**：改了 `base_url`、`api_key`、思考预算都不用重启后端就能生效。构建结果按连接信息缓存（`config/model.py:40`），键里带 api_key，改 key 后缓存自然失效。
-
-#### 约束 #1：`ModelRequest.runtime` 没有 `.config` 属性，但有 `.context`
-
-切模型直接读 `request.runtime.context.model`。只有摘要路径（拿不到 Runtime）才用 `langgraph.config.get_config()` 读平台镜像的 `configurable`。
-
-#### 约束 #2：中间件顺序
-
-`middleware=` 里**越靠前越外层**。切换中间件要排在 prompt-caching / memory 之前——这样内层的 `AnthropicPromptCachingMiddleware` / `MemoryMiddleware` 看到的是**已经换过的模型**，缓存断点才会按新模型决定加不加。
-
-#### 约束 #3：切换只作用于主 agent
-
-`isolated` / `general-purpose` 子 agent 用各自配置里的模型。**别让子 agent 跟着切**。
-
-`mode="fork"` 的子 agent 是例外——它会继承父级**全部 middleware**（deepagents `graph.py` 里 `if is_forked and middleware: ...`），其中就包括 `ChatModelSwitchMiddleware`。不处理的话，fork 子 agent 自己 `conf/subagents.toml` 里配的模型会被父对话选中的模型覆盖。
-
-**解法**（`model_switch.py:136`）：往规格的 `middleware` 里放一个 `.name` 相同、但 `enabled=False` 的实例——deepagents 按 `.name` 合并自定义中间件，同名项原地替换，父级继承来的那个就被顶掉了。
-
-**新增任何 fork 入口时都要调用 `apply_model_switch_policy()`**，别只依赖 `agent.py` 当前这一处。
-
-#### 边界
-
-摘要模型也跟着切，但 **harness profile 和压缩阈值仍按启动模型算**。这是已知的不一致，能接受但得知道。
-
-#### 附带：思考配置的两样东西
-
-**思考要配两样，缺一样就静默失效**：
-
-1. **思考预算**在 `[models.thinking]` 按 `"供应商名:模型名"` 配（单位 token，缺省=不开）。**只有 anthropic 协议支持**——openai 协议配了直接报错，不猜、不静默忽略。
-   - Anthropic 要求 `budget_tokens < max_tokens`，给小了输出额度会被思考挤掉，所以 `max_tokens` 按预算的两倍兜底。
-2. **供应商私有开关**在 `[models.providers.*.extra_body]`——原样透传进请求 body。典型例子：**MiniMax 带工具时不给 `interleaved_thinking`，思考会被静默丢掉**（不报错、响应里就是没有 thinking 块）。
-   - 为什么不给所有 anthropic 端点都带上：官方 Anthropic API 对未知字段严格校验（多余字段直接 400），所以必须由供应商自己声明。
-
-**代码锚点**：`graph/model_switch.py`、`config/model.py:138`。
-
-### 4.4 工作空间：运行期参数，不是建图时配置
-
-**这是本项目最核心的架构约束**，单独一节。
-
-#### 问题
-
-同一张图要服务不同项目的 thread。如果工作空间在建图时定死，就得为每个项目建一张图。
-
-#### 解法
-
-**backend 的根目录是 property**（§2.4.3），跟着当前运行的工作空间走。
-
-#### 四条约束
-
-1. **FS 操作必须走线程**。`langgraph dev` 的 blockbuster 会拦下事件循环里的同步 FS 调用。`_avalidate_workspace()` 内部 `asyncio.to_thread`（`workspace.py:292`）。
-2. **不合法就失败，不静默退回默认目录**。路径不存在时退回默认工作空间，等于把 agent 的写操作落到一个**用户没选过的目录**里，比报错危险得多。
-   - 而且 `WorkspaceError` **继承 `ValueError`**（`workspace.py:33`）：平台的 SSE `error` 事件只把内置异常（ValueError / TypeError / RuntimeError）的 `str(exc)` 透传出去，其它异常统一打码成 "An internal error occurred"。裸 Exception 会让用户只看到一句打码，完全不知道是工作空间的问题。
-3. **没选工作空间 = 用后端默认工作空间**，不是拒绝一切。默认工作空间是 `SCODE_WORKSPACE` 环境变量优先，否则进程 cwd，**结果被缓存**（第一次算的时候要读文件系统，在建图阶段，不在事件循环里）。
-4. **绝对路径要对着 `resolved` / `given` 两种形态剥前缀**（§2.4.4）。
-
-#### 缓存必须每轮刷新
-
-只缓存首次结果的话，目录被删 / 被替换后 `before_agent` 会永远缓存命中，"工作空间不合法就失败"就成了空话。所以每轮 `before_agent` 重新校验并刷新缓存。
-
-**HITL 恢复不经过 `before_agent`**——恢复时前端可能带着新的工作空间，所以模型调用前还要补一次缓存兜底（`workspace.py:300`）。
-
-#### 任务级参数的统一设计
-
-`workspace` / `permissions` / `skills` 是**任务级**参数，按 `threadId` 存而非全局：同任务内前后两条消息可能针对不同目录、不同 skill。另有 `draft` 副本，`createThread()` 时 `adoptDraft()` 固化并重置，否则两个任务的运行边界会串。
-
-**`model` 不是任务级**——它是全局偏好（localStorage），但每次 run 仍随请求走。
-
-四个参数都放在 run 的 **`context`** 里（后端 `graph/run_context.py` 的 `RunContext` 是 `context_schema`），**不再塞进 `configurable`**——后者是无类型字典，取值全靠字符串 key，错了只能运行时炸。
-
-**同一请求不能同时带 `context` 和 `config.configurable`**（并存会 400）。`thread_id` 调用方放在 URL 里，不要自己塞进 `configurable`。
-
-#### 代码锚点**：`graph/workspace.py`、`graph/run_context.py`、`graph/backend.py:56`。
-
-### 4.5 子 agent 过程回传：一个"流拿不到"的坑
-
-**答题要点**：这个坑很典型，体现的是"知道框架的边界在哪"。
-
-#### 问题
-
-deepagents 的 `task` 工具内部用 `subagent.invoke()` 调子 agent，**`invoke()` 不产生流**。子 agent 侧写 custom 事件能写成功，但父图**收不到**（`subgraphs: true` 也无效）。
-
-父图只拿到最后一条汇报文本——子 agent 内部跑了什么、想了什么，全看不见。
-
-#### 为什么不用流式转发
-
-框架的 task 工具是私有实现（`_build_task_tool`），拿不到它的 `invoke()` 调用点。我们如果自己包一层 task 工具，就得重复实现框架那一整套 fork / response_format / interrupt 语义，框架一升级就跟着坏。
-
-#### 解法：走框架官方的自定义 state 通道
-
-**两步**（`graph/subagent_trace.py`）：
-
-1. **子 agent 侧**挂 `SubagentTranscriptMiddleware`，在 **`after_agent`**（不是 `after_model`）里把整轮历史写进通道 `scode_subagent_sessions`，**用临时键** `__pending__`。
-   - 为什么是 `after_agent`：它只在子 agent 整轮跑完时触发一次，写的是**完整**的会话历史；`after_model` 每轮模型调用都会触发，会写出半截历史，还要自己去重。
-   - 为什么用临时键：子 agent 拿不到父图的 tool_call_id（隔离模式下它只看得到父图的 `messages`）。
-2. **父图侧**挂 `SubagentSessionBinder`，在 **`wrap_tool_call`** 里从 task 返回的 `Command.update` 捞出来，**用父图那条工具调用的 id 重新编组**。
-
-原理：框架的 task 工具在交回结果时，会把**子 agent 状态里除了框架自带键之外的所有键**原样带回去（`_return_command_with_state_update`）。自定义通道不在排除名单里，于是 transcript 自动回到父图。
-
-#### 两个约束
-
-- **通道名不能用 `PrivateStateAttr`**——它会被 `OmitFromSchema` 排除，前端从 `/threads/{id}/state` 读不到。子 agent 会话页要能在刷新页面后还原。
-- **保留框架原生 task 工具，别注册同名工具**（会报 `Unknown tools`）。
-
-#### 并发下的临时键冲突
-
-同一时刻只有一个子 agent 在跑——父图的一个 `tools` 节点里如果并行委派了多个子 agent，它们的 transcript 会撞在同一个临时键上。后到的会覆盖先到的。
-
-**这种情况靠父图侧从 `Command.update` 里逐个捞**（每个 task 调用各自返回一份 `Command`，各自带自己那份 transcript），所以不会真的丢。
-
-#### 附带：transcript 长度上限
-
-transcript 会进 checkpoint（每次工具调用都存一份），不设上限的话一个跑了几十轮的子 agent 会把状态撑大。截断时**保留最后 N 条**（200）——结论在末尾，开头的铺垫价值最低。
-
-**代码锚点**：`graph/subagent_trace.py`。
-
----
-
-## 5. AI Coding 工具链
-
-### 5.1 核心理念：把项目知识固化成 agent 能读的结构化文档
-
-**答题要点**：我的观点是——**AI 编码工具的能力差距，很大一部分不在模型，在上下文质量**。与其每次对话解释一遍，不如把约束写成 agent 每次都会自动加载的结构。
-
-这个仓库本身就是这个理念的产物：
-
-| 机制 | 文件 | 作用 |
-|---|---|---|
-| **硬约束清单** | `AGENTS.md` | 22 条约束，每条一句话说结论 + 指向详细文档的小节 |
-| **领域知识 skill** | `.agents/skills/` | 渐进式披露的框架知识，agent 按需读 |
-| **现状文档** | `docs/backend/backend.md` | 按**能力**组织，末尾有「已验证的事实」 |
-| **目标契约** | `docs/overall-design.md` | 设计意图，与代码冲突时以后端文档为准 |
-
-#### `AGENTS.md` 的写法
-
-**它是「硬约束清单」，不是说明书。** 每条只给结论和一句话原因，末尾用 `→` 指向后端文档的对应小节。
-
-为什么这么写：
-- **只给结论**——agent 不会读完 200 行说明书再行动，它需要的是"不能做什么"和"为什么"
-- **带小节索引**——需要深挖时 agent 能自己往下钻，但默认不用
-- **显式标注踩过的坑**——比如"别给 `create_deep_agent()` 传 `checkpointer`"，附一句"`langgraph dev` 会直接抛 ValueError"。这一句话省下的是 agent 下一次运行才知道的整个调试循环
-
-#### skill 的作用
-
-`.agents/skills/` 下是 langchain 官方 skills（deep-agents-core / langgraph-fundamentals / langchain-middleware …），还有项目自己的。
-
-**它们解决的是"框架 0.x、迭代快、凭记忆写会错"**。`AGENTS.md` 第 1 条明确要求：写 deepagents / LangGraph 代码前先查这些 skill 和线上文档。
-
-这在实践中价值很大——本项目里框架"中间件按 `.name` 合并"、"取公开别名要用 `serialized_name`"这些坑，都是从框架源码和 skill 里确认的，不是猜的。
-
-### 5.2 保证代码质量：项目里的具体实践
-
-#### 实践 #1：单一事实源
-
-同一个概念只在一个地方定义，其他地方引用。
-
-- **路径常量**全部集中在 `graph/paths.py`——记忆文件名、全局 skill 路由、用户记忆目录。`permissions.py` / `memory.py` / `backend.py` 都从这儿取。
-- **MCP 工具名**由 `_qualified_name()` 统一生成 `mcp__{服务器}__{工具}`。
-- **前端命令文本** `/compaction` 在后端 `compaction.py:35` 和前端 `web/src/lib/commands.ts` 各有一份——**这是已知的双份**，改的时候要一起改（代码里注释里点明了）。
-
-#### 实践 #2：不硬编码框架的字面量
-
-```python
-# graph/compaction.py
-def _framework_summary_name() -> str:
-    return SummarizationMiddleware.serialized_name
-```
-
-**从框架那里问出来，不是写死**。框架升级改了公开别名，这里跟着变；写死的话升级后静默变成两份中间件同时跑。
-
-同样的做法用在 skill 中间件（`SkillsMiddleware.__name__`）。
-
-#### 实践 #3：决策留"为什么"
-
-代码里的注释不写"做了什么"（代码自己会说），写**为什么这么做、为什么不能用另一种做法**。比如：
-
-- `backend.py` 的 `cwd` setter 有一整段解释"为什么属性查找时数据描述符优先于实例 `__dict__`"
-- `permissions.py` 的 `_describe_memory` 解释了"改路径不等于改内容，纯误导"
-- `memory.py` 的 `_HTML_COMMENT_RE` 解释了"自己留一份正则而不是 import 框架私有函数：剥注释这个行为要跟框架一致，但框架那个是下划线开头的私有实现，改名就会断"
-
-**这类注释的价值是防止下一个人（或下一个 agent）把它"优化"回去。**
-
-#### 实践 #4：把"已验证的事实"和"推测"分开
-
-`docs/backend/backend.md` 每节末尾有「已验证的事实」小节——把踩过的坑固化下来，不让下一个人重新踩。
-
-代码注释里也区分"实测"和"应该"：
-
-```python
-# prompts.py
-### 实测（MiniMax-M3 + 本项目 subagent 配置，2026-10-21）
-| 组 | 提示词 | 用户请求 | 结果 | ...
-```
-
-带表格、带具体配置、带结论。**面试时这张表就是最好的证据**——它证明我不是"觉得这样更好"，是"做成了对照组实验"。
-
-#### 实践 #5：单一职责的文件切分
-
-`graph/` 下每个文件一个能力：`backend.py`（造什么 backend）/ `subagent_policy.py`（子 agent 该用哪套策略）/ `permissions.py`（HITL）/ `workspace.py`（工作空间解析）。
-
-`subagent_policy.py` 的模块 docstring 解释了这个切分理由：让 `backend.py` 不反向依赖 `permissions` / `memory` / `skills`。
-
-#### 实践 #6：文档与代码的关系明确
-
-- **`docs/backend/backend.md` 是现状文档**（按能力组织）——描述"现在是什么样"
-- **`docs/overall-design.md` 是设计**——描述"想做成什么样"
-- **冲突时以后端文档为准**
-- **改到相关代码时顺手更新文档段落**
-
-#### 实践 #7：破坏性变更不静默
-
-`AGENTS.md` 的 Security 一节明确列出**当前已知的覆盖缺口**（`/user-skills/` 可写、`/user-memory/` 下的其他文件不受 HITL 覆盖、agent 仍能读到 `conf/config.toml` 里的 api_key）。
-
-**把"我知道这里有洞"写进文档，而不是等着被利用或被发现。**
-
-### 5.3 我实际怎么用这些工具（按你真实情况微调）
-
-> 这段按你自己的实际使用情况改写，面试官会顺着问细节。**必须写真实的**——说自己没用过的东西比不回答风险大得多。
-
-**建议覆盖的四个点：**
-
-1. **分工**：什么活自己写、什么活交给 AI
-   - 适合交给 AI：样板代码、跨文件的机械改动、写测试的骨架、根据报错定位
-   - 适合自己写：架构决策、并发/安全边界、**性能敏感路径**
-   - **判断标准**：改错了能不能一眼看出来。样板代码改错了 AI 自己能查；安全边界改错了 AI 不知道，得人看
-
-2. **怎么给上下文**
-   - 项目根目录放 `AGENTS.md`（Claude Code / Cursor 会自动读）
-   - 领域知识拆成 skill，按需加载而不是全量塞进 system prompt
-   - **一次只给一件事**——大而全的需求描述会让 AI 猜
-
-3. **怎么审 AI 的产出**
-   - **先读 diff 再读代码**：AI 写的代码第一遍要当"别人的代码"读
-   - **重点看边界**：错误处理、并发、权限边界、异常路径——AI 最容易在这里自信地写错
-   - **警惕"看起来对"**：AI 会写出一个能跑但语义错的实现（比如 `sort_keys=True` 漏了导致绕过检测）
-
-4. **怎么用 AI 帮你 review AI**
-   - 让另一个 AI 审查上一个 AI 的产出（换上下文 = 换视角）
-   - **但要人工终审**——AI review AI 会漏掉两边共有的盲区
-
-### 5.4 这个项目对"AI 编码"这件事本身的价值
-
-**这个问题面试官很可能问，因为它是你项目的元问题。**
-
-> 用 AI 写一个 AI Agent 产品，讽刺吗？我的看法是：**这个项目里 AI 能帮上忙的部分和帮不上忙的部分，恰好暴露了当前编码 agent 的能力边界。**
-
-**AI 能帮上忙的**：把框架 API 的用法查清楚、写出样板代码、根据报错快速定位、把一份设计翻译成多个文件的改动。
-
-**AI 帮不上忙的**（这些恰恰是本项目最关键的部分）：
-- **发现框架的隐式约定**。"中间件按 `.name` 合并" 这件事，文档里没写，得读框架源码才知道
-- **判断"静默失效"**。"`RunnableLambda` 跨线程丢 contextvar" 这类 bug 不报错、只是默默退回默认模型——这类问题 AI 自己写自己审是发现不了的
-- **安全边界的完整性**。"`delete` 递归删除不走 `execute` 所以绕过了确认"——这要求把整个工具集和确认机制一起想
-- **实验设计**。§2.1 那张提示词对照表，是设计出来的，不是生成出来的
-
-**所以我给 AI 的定位是**：加速"知道要做什么之后的实现"，不替代"判断该做什么"。这个项目里最花时间的部分——读框架源码、定位隐式约定、设计对照实验——恰恰是 AI 目前最弱的部分。
-
----
-
-## 6. 已知边界（主动交代，比被问出来强）
-
-面试官如果深挖，能问到这些。**主动说 = 展示工程判断，被问出来 = 显得没想清楚。**
-
-### 6.1 安全边界
-
-| 缺口 | 现状 | 根因 |
-|---|---|---|
-| `/user-skills/` 可写 | 本意是只读入口，实际可写 | `FilesystemBackend` 没有只读开关 |
-| `/user-memory/` 下其他文件不受 HITL 覆盖 | 只有 `memory.md` 在判定里 | 判定是精确路径匹配 |
-| agent 能读到 `conf/config.toml` 里的 api_key | 不受 HITL 覆盖 | 文件工具能读工作空间内任何文件 |
-| `normal` 档只是正则过滤器 | 不是安全边界 | 正则不可能穷尽 shell 的能力 |
-| shell 能绕过文件工具权限 | 框架硬限制 | backend 支持命令执行时 `FilesystemMiddleware` 不接受 `permissions` |
-
-**根本矛盾**：`/user-memory/` 指向整个 `~/.scode/`，而 `.agents/skills/` 也在里面——一条路由同时覆盖了两个不同信任级别的东西。
-
-### 6.2 协议层
-
-- **`join_stream` 不补发断线前的内容**——所以恢复后必须以 `/state` 为准对齐，不能只依赖流
-- **轮询恢复有 10 分钟上限**——超时会提示用户刷新。长时间运行的活（比如跑测试套件）可能撞上
-- **`messages` 档给的是累计快照**——自己算增量。平台如果改了快照语义，这里会错
-
-### 6.3 一致性
-
-- **摘要模型跟着切，但 harness profile 和压缩阈值仍按启动模型算**
-- **思考预算只有 anthropic 协议支持**——openai 协议的 `reasoning_effort` 是枚举档位，第三方端点各有私有字段，没猜
-- **prompt caching 断点只对 ChatAnthropic 生效**——换 openai 协议会静默失效
-
-### 6.4 工程现状
-
-- **没有自动化测试，没有 CI**。这是刻意的取舍——这是个学习项目，目标是"能跑、能看懂、能改"。验证靠手工步骤（`docs/backend/backend.md` §7）。
-  - **面试时这么答**："我知道这是个短板。如果要做生产化，第一步是给 `permissions.py` 的危险模式匹配、`repeated_calls.py` 的签名去重、`workspace.py` 的路径剥离这三块补单元测试——它们是纯函数、逻辑密集、最容易回归、也最容易出错。"
-- **端口锁死 2024**。被占用就启动失败，不自动换端口——因为前端默认连 2024，自动换端口会导致前端连旧代码，看起来像"改了没生效"。`langgraph dev` 自己会换端口，就绪检查只轮询 2024，会打到旧服务上误报"已就绪"。
-- **MCP 工具建图时静态注册**——改 `conf/mcp.json` 要重启后端
-
----
-
-## 7. 追问速查（按主题）
-
-### "任务拆解"
-
-- 怎么判断该不该委派？→ 提示词里点不点名没用，看用户请求；想提高委派率改 subagent 的 `description`（`prompts.py:31`）
-- 委派的上下文怎么传？→ description 里写全，子 agent 是无状态的，看不到主 agent 的对话
-- 子 agent 怎么保证不越权？→ 换无 shell backend + 不继承 MCP 工具 + 继承父级 interrupt_on（`subagent_policy.py:55`）
-
-### "上下文管理"
-
-- 压缩策略怎么定的？→ 框架的 `compute_summarization_defaults(model)`，按上下文窗口算，不自己拍脑袋
-- 摘要用哪个模型？→ 当前选中的模型，摘要也是模型调用的一部分
-- 记忆和上下文什么关系？→ 记忆是**跨会话**的，注入系统提示词；压缩是**会话内**的，产出摘要也进上下文
-- skill 为什么不用框架的？→ 项目级要跟运行期工作空间走，框架的源是建图时定死的
-
-### "记忆系统"
-
-- 记忆存在哪？→ 项目级 `<workspace>/.scode-memory.md` + 用户级 `~/.scode/memory.md`
-- 为什么不用向量库？→ 记忆是**事实和约定**，不是语义检索场景；文件可读可 diff 可手改，agent 自己就能维护。向量库适合"很多条相似文档里找最相关的几条"
-- 怎么防止记忆写错？→ HITL 拦截 + 8000 字上限 + 一次会话只读一次（写进去本次会话读不到，下次才生效）
-- 记忆文件不自动创建？→ 对。框架那份英文模板假设文件存在，直接教模型用 `edit_file`——对不存在的文件会直接报错
-
-### "工具调用"
-
-- 怎么防止模型乱删文件？→ `delete` 也进 HITL（它是递归的，且不走 `execute`）
-- 工具的权限怎么管？→ 三档 + 危险模式正则表；但 `normal` 档不是安全边界，要确定性切 `manual`
-- 工具结果太大怎么办？→ 落盘到 `.scode/large_tool_results/`，工具消息里给路径，agent 需要时 `read_file` 读回来
-
-### "HITL"
-
-- 中断之后怎么恢复？→ `command.resume.decisions`，个数必须和 `action_requests` 一样多，对不上框架直接抛错
-- 恢复时要注意什么？→ `context.permissions` / `model` / `skills` 都要原样带回去
-- 为什么档位记在 state 里？→ `when` 谓词恢复时会再跑一次，只读客户端回传的值会被带偏
-- 能不能给每个工具配不同的确认粒度？→ 能，这就是 `allowed_decisions` 的设计
-
-### "流式"
-
-- 为什么不用 EventSource？→ 不支持自定义 header，鉴权 token 进 URL 会进日志
-- 怎么去重？→ 三层：`sawLiveText`（回合内）、`sawExplicitMessages`（跨来源）、`seenToolCalls`（按 id）
-- messages 给的是增量吗？→ **不是，是累计快照**，得自己算差
-- 断线了怎么办？→ 三级：join → 轮询 state → 判定 run 是否还活着
-
-### "并发"
-
-- 多个 run 能同时跑吗？→ 同一线程只允许一个（`isGenerating` guard）；子 agent 之间可以并行委派；MCP 同服务器调用串行、跨服务器并发
-- 取消怎么做？→ 本地 abort + 后端 cancel，缺一不可（否则白烧 token）
-- 切线程时正在跑怎么办？→ 先 cancel 再切；轮询用 generation 代号防串台
-
-### "成本"
-
-- 怎么控制 token？→ 压缩 + 记忆截断 + 产物落盘 + prompt caching + 模型实例缓存 + 取消即中止 + 重复调用拦截
-- 重复调用拦截怎么实现的？→ 签名 = tool 名 + `sort_keys` 后的参数 JSON，只数**连续**失败，排除 HITL 拒绝和自身拦截消息
-
-### "架构"
-
-- 为什么 LangGraph？→ checkpoint 存完整图状态（中断能续跑）、图级中断原语、四档流式、状态归约器、`context_schema` 类型化运行期参数
-- 为什么不用自己写 ReAct 循环？→ 因为要做的这些事（持久化、中断、状态归约、流式）自己写一遍就是重造 LangGraph。但框架 0.x 的隐式约定必须读源码才知道
-- SQLite 够用吗？→ 单机单人够用；并发写入是短板
-- 模型切换怎么实现的？→ `request.override(model=...)`，每次模型调用前重读配置；三条约束（runtime.context、顺序、只作用主 agent）
-- 工作空间为什么是运行期参数？→ 同一张图服务不同项目；backend 的 `cwd` 做成 property
-
----
-
-## 附：文档与代码的对应关系
-
-| 文档 | 内容 |
+| 主题 | 代码 |
 |---|---|
-| `AGENTS.md` | 22 条硬约束 + 速查表 |
-| `docs/backend/backend.md` | 后端现状（按能力组织），§7 是手工验证步骤 |
-| `docs/overall-design.md` | 目标契约（与代码冲突时以后端文档为准） |
-| `docs/frontend-design.md` | 前端交互 |
-| `docs/learning-path.md` | 框架背景 |
-| `learn/` | 17 篇前端学习文档（Vite/React/网络层/流式/状态管理） |
-| `stupid_code/API.md` | 后端实现的 API 契约 |
-
-**后端实现的核心文件**：
-
-| 文件 | 能力 |
-|---|---|
-| `graph/agent.py` | 建图、中间件栈组装 |
-| `graph/backend.py` | 文件与命令 backend、运行期 cwd |
-| `graph/workspace.py` | 工作空间解析与校验 |
-| `graph/permissions.py` | HITL 三档、危险模式、记忆路径判定 |
-| `graph/memory.py` | 双作用域长期记忆 |
-| `graph/compaction.py` | 上下文压缩 |
-| `graph/skills.py` | skill 发现与钉选 |
-| `graph/model_switch.py` | 运行期模型切换 |
-| `graph/subagent_policy.py` | 子 agent 权限/工具策略 |
-| `graph/subagent_trace.py` | 子 agent 会话回传 |
-| `graph/mcp.py` | MCP 加载与长会话管理 |
-| `graph/repeated_calls.py` | 重复失败拦截 |
-| `graph/persistence.py` | SQLite checkpoint + store |
-| `graph/run_context.py` | 运行期任务参数 schema |
-| `config/model.py` | 模型构建、思考预算、供应商扩展 |
-| `config/prompts.py` | 系统提示词 |
-| `admin/` | `/admin` 接口（模型/记忆/skill/工作空间） |
-
-**前端核心文件**：
-
-| 文件 | 能力 |
-|---|---|
-| `web/src/api/sse.ts` | SSE 解析器 |
-| `web/src/api/events.ts` | 事件归一化与去重 |
-| `web/src/api/run.ts` | run / resume / join / cancel |
-| `web/src/api/thread.ts` | 会话与状态快照 |
-| `web/src/store/conversationStore.ts` | 会话状态机、恢复逻辑 |
-| `web/src/store/taskStore.ts` | 任务级参数（workspace/permissions/skills） |
+| 建图入口 | `stupid_code/graph/agent.py:65` |
+| 系统提示词 | `stupid_code/config/prompts.py` |
+| 运行期参数 | `stupid_code/graph/run_context.py:23` |
+| backend（磁盘 + shell） | `stupid_code/graph/backend.py` |
+| 权限与 HITL | `stupid_code/graph/permissions.py:110`、`:389` |
+| 工作空间 | `stupid_code/graph/workspace.py:207`、`:341` |
+| 长期记忆 | `stupid_code/graph/memory.py:36`、`:267` |
+| Skills | `stupid_code/graph/skills.py:35`、`:290` |
+| MCP | `stupid_code/graph/mcp.py:48`、`:86` |
+| 子 agent 策略 | `stupid_code/graph/subagent_policy.py:55` |
+| 子 agent 会话回传 | `stupid_code/graph/subagent_trace.py:120`、`:155` |
+| 任务清单 | `stupid_code/graph/todo.py:103` |
+| 上下文压缩 | `stupid_code/graph/compaction.py:244` |
+| 模型切换 | `stupid_code/graph/model_switch.py:100`、`:150` |
+| 重复失败拦截 | `stupid_code/graph/repeated_calls.py:172` |
+| ask_user | `stupid_code/graph/ask_user.py:116`、`:335` |
+| `/goal` 流程 | `stupid_code/graph/goal_flow.py:103`、`:182` |
+| 验收标准注入 | `stupid_code/graph/goal.py:117` |
+| 侦察 agent | `stupid_code/graph/goal_scout.py:95` |
+| `/admin` 接口 | `stupid_code/admin/`（`threads.py`、`workspaces.py`、`memory.py`、`models.py`、`skills.py`） |
+| SSE 解析 | `web/src/api/sse.ts:24` |
+| 事件归一化 | `web/src/api/events.ts:342` |
+| run / resume | `web/src/api/run.ts:82`、`:161` |
+| 断线恢复 | `web/src/store/conversationStore.ts:500` |
+| 任务级参数 | `web/src/store/taskStore.ts:91` |
+| 调试：抓最终 prompt | `examples/dump_prompt.py` |
+| 后端现状与已验证事实 | `docs/backend/backend.md` |
+| 硬约束 | `AGENTS.md` |
