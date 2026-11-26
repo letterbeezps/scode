@@ -26,12 +26,22 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 
 from stupid_code.graph.paths import (
+    LEGACY_MEMORY_FILENAME,
+    LEGACY_PROJECT_MEMORY_SOURCE,
+    LEGACY_USER_MEMORY_SOURCE,
     MEMORY_FILENAME,
+    PROJECT_MEMORY_SOURCE,
     USER_MEMORY_SOURCE,
+    legacy_user_memory_path,
     user_memory_path,
 )
 from stupid_code.graph.run_context import run_context_of
-from stupid_code.graph.workspace import WorkspaceError, current_workspace
+from stupid_code.graph.workspace import (
+    WorkspaceError,
+    WorkspacePaths,
+    current_workspace,
+    current_workspace_paths,
+)
 
 DEFAULT_PERMISSION_LEVEL = "normal"
 """前端没传（或传了不认识的值）时的默认档位。"""
@@ -189,33 +199,82 @@ def _file_path_of(request: ToolCallRequest) -> str:
     return path if isinstance(path, str) else ""
 
 
-def memory_scope_of(path: str) -> str | None:
+def _workspace_paths() -> WorkspacePaths | None:
+    """当前运行的工作空间（两种路径形态）；拿不到就返回 `None`。
+
+    **只读缓存**：热路径（每次工具调用）都会走到这里，不能碰文件系统。
+    缓存由 `WorkspaceMiddleware.before_agent` 每轮刷新、`wrap_model_call`
+    兜底补齐，正常情况下都是命中。
+    """
+    try:
+        return current_workspace_paths()
+    except Exception:  # noqa: BLE001 —— 判据不能把整轮 run 带崩
+        return None
+
+
+def memory_scope_of(
+    path: str,
+    workspace: WorkspacePaths | None = None,
+) -> str | None:
     """这个路径属于哪个记忆作用域；不是记忆文件就返回 `None`。
 
-    `user` = 用户级（`~/.scode/memory.md`，跨所有工作空间共用）
-    `project` = 项目级（`<工作空间>/.scode-memory.md`，只对这个项目有效）
+    `user` = 用户级（`~/.scode/AGENTS.md`，跨所有工作空间共用）
+    `project` = 项目级（`<工作空间>/AGENTS.md`，只对这个项目有效）
 
     **纯字符串判断，不碰文件系统**——见 `is_memory_path` 的说明。
+
+    `workspace` 传当前工作空间的两种形态；传 `None` 表示拿不到（这时对
+    `AGENTS.md` 走保守兜底，见下面）。
     """
     if not path:
         return None
+    # 虚拟路径
     if path == USER_MEMORY_SOURCE:
         return "user"
-    # 项目级：文件名匹配——任何工作空间下的 .scode-memory.md 都算。
-    # 用户级文件名是 memory.md，两者不会撞。
-    if os.path.basename(path) == MEMORY_FILENAME:
+    if path == LEGACY_USER_MEMORY_SOURCE:
+        return "user"
+    if path == PROJECT_MEMORY_SOURCE:
         return "project"
-    # 用户级：精确等于 $SCODE_HOME/memory.md。放最后，因为 expanduser
-    # 理论上可能抛异常——那也不该把前面已经判出来的项目级一起丢掉。
+    if path == LEGACY_PROJECT_MEMORY_SOURCE:
+        return "project"
+
+    # 宿主绝对路径。用户级：精确等于 $SCODE_HOME/AGENTS.md（`~` 展开后）。
+    # **不按文件名匹配**：`AGENTS.md` 太通用，项目里随便一个都不该被当成
+    # 用户级记忆。
     try:
-        if os.path.expanduser(path) == str(user_memory_path()):
-            return "user"
+        expanded = os.path.expanduser(path)
     except Exception:  # noqa: BLE001 —— 判据不能把整轮 run 带崩
-        return None
+        expanded = path
+    try:
+        if expanded == str(user_memory_path()):
+            return "user"
+        if expanded == str(legacy_user_memory_path()):
+            return "user"
+    except Exception:  # noqa: BLE001 —— 同上
+        pass
+
+    # 项目级：`<工作空间>/AGENTS.md`。**必须按工作空间根匹配，不能按
+    # basename**——`AGENTS.md` 在项目里到处都是，`docs/AGENTS.md` 不是记忆。
+    # 两种形态都试：模型手里可能是软链形态（用户手打的），也可能是真实
+    # 形态（系统提示词里给的）。
+    if workspace is not None:
+        for root in workspace.candidates():
+            target = os.path.normpath(str(root / MEMORY_FILENAME))
+            if os.path.normpath(expanded) == target:
+                return "project"
+    elif os.path.basename(path) == MEMORY_FILENAME:
+        # 拿不到工作空间时的**保守兜底**：宁可多拦，也不能漏——漏了等于
+        # 记忆写入绕过了人工确认。
+        return "project"
+
+    # 旧版项目级：basename 是 `.scode-memory.md`，名字唯一，任何工作空间下
+    # 的都算。
+    if os.path.basename(path) == LEGACY_MEMORY_FILENAME:
+        return "project"
     return None
 
 
-def is_memory_path(path: str) -> bool:
+def is_memory_path(path: str, workspace: WorkspacePaths | None = None) -> bool:
     """这个路径是不是 agent 的长期记忆文件。
 
     **纯字符串判断，不碰文件系统**。`when` 谓词跑在工具调用链上，而
@@ -224,15 +283,19 @@ def is_memory_path(path: str) -> bool:
 
     认这几种写法：
 
-    - 虚拟路径 `/.scode-memory.md`（项目级）、`/user-memory/memory.md`（用户级）
-    - 宿主绝对路径：文件名是 `.scode-memory.md`——软链形态、真实形态都认
+    - 虚拟路径 `/AGENTS.md`（项目级）、`/user-memory/AGENTS.md`（用户级）
+    - 宿主绝对路径：`<工作空间>/AGENTS.md`——软链形态、真实形态都认
       （哪个工作空间都一样）
-    - 用户级绝对路径：精确等于 `$SCODE_HOME/memory.md`（`~` 展开后）
+    - 用户级绝对路径：精确等于 `$SCODE_HOME/AGENTS.md`（`~` 展开后）
 
-    最后一条**不按文件名匹配**：`memory.md` 太通用，项目里随便一个
-    `memory.md` 都不该被当成用户级记忆。
+    两条**故意不按文件名匹配**：`AGENTS.md` 太通用，项目里随便一个
+    `docs/AGENTS.md` 都不该被当成记忆——用户级只认精确等于
+    `$SCODE_HOME/AGENTS.md` 的那个，项目级只认工作空间根的那一个。
+
+    拿不到工作空间时对 `AGENTS.md` 走保守兜底（按 basename 判）：宁可多拦
+    一次，也不能让记忆写入绕过人工确认。
     """
-    return memory_scope_of(path) is not None
+    return memory_scope_of(path, workspace) is not None
 
 
 def should_interrupt_memory(request: ToolCallRequest) -> bool:
@@ -253,7 +316,7 @@ def should_interrupt_memory(request: ToolCallRequest) -> bool:
     level = _level_of(request)
     if level == LEVEL_AUTO:
         return False
-    return is_memory_path(_file_path_of(request))
+    return is_memory_path(_file_path_of(request), _workspace_paths())
 
 
 def _describe_memory(tool_call: dict[str, Any], state: Any, runtime: Any) -> str:
@@ -263,13 +326,13 @@ def _describe_memory(tool_call: dict[str, Any], state: Any, runtime: Any) -> str
         args = {}
     path = args.get("file_path")
     path = path if isinstance(path, str) else "（路径未知）"
-    scope = memory_scope_of(path)
+    scope = memory_scope_of(path, _workspace_paths())
 
     if scope == "user":
-        scope_text = "**用户级**（`~/.scode/memory.md`）—— 跨所有工作空间共用"
+        scope_text = "**用户级**（`~/.scode/AGENTS.md`）—— 跨所有工作空间共用"
         impact = "它会跟着你到**每一个**项目。"
     else:
-        scope_text = "**项目级**（工作空间根的 `.scode-memory.md`）—— 只对这个项目有效"
+        scope_text = "**项目级**（工作空间根的 `AGENTS.md`）—— 只对这个项目有效"
         impact = "它只影响**当前这个项目**。"
 
     parts = [
@@ -283,6 +346,16 @@ def _describe_memory(tool_call: dict[str, Any], state: Any, runtime: Any) -> str
         "写错了不会立刻生效（当前会话读的是会话开始时的快照），但"
         "**下个会话就会生效**，而且没人会提醒你。",
     ]
+
+    if scope == "project":
+        parts.extend(
+            [
+                "",
+                "⚠️ **这个文件就是项目自己的 `AGENTS.md`**，里面可能已经有别人写的"
+                "项目说明。整份覆盖会把那些内容冲掉——要保留原有内容，就让模型改用 "
+                "`edit_file` 追加或融合，而不是 `write_file` 整份重写。",
+            ]
+        )
 
     # 预览要写进去的内容。write_file 是 content，edit_file 是 new_string。
     content = args.get("content")

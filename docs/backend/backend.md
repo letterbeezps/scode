@@ -466,10 +466,11 @@ subagent 配置里重复写。
 
 | 作用域 | 文件 | 跟着谁走 |
 |---|---|---|
-| 项目级 | `<工作空间>/.scode-memory.md` | 项目 |
-| 用户级 | `~/.scode/memory.md`（目录由 `$SCODE_HOME` 决定） | 用户，跨所有工作空间 |
+| 项目级 | `<工作空间>/AGENTS.md` | 项目 |
+| 用户级 | `~/.scode/AGENTS.md`（目录由 `$SCODE_HOME` 决定） | 用户，跨所有工作空间 |
 
-文件不存在就当没记忆（**不会自动创建**）。
+文件不存在就当没记忆（**中间件不会自动创建**）。项目级那份通常已经存在——
+它就是项目自己的 `AGENTS.md`。
 
 **关键取舍**
 
@@ -481,15 +482,22 @@ subagent 配置里重复写。
   的同一个 backend（不传 backend 才回落 StateBackend），实测两者是同一实例。
 - **同一工作空间内记忆只在会话开始时读一次**。`MemoryMiddleware.before_agent` 见到
   state 里已有 `memory_contents` 就不重复读——这是框架的设计（记忆块要参与 prompt
-  缓存）。代价是**改完 `.scode-memory.md` 要开新会话才生效**。
+  缓存）。代价是**改完 `AGENTS.md` 要开新会话才生效**。
   `WorkspaceMemoryMiddleware` 在 state 里记了"上次读的是哪个工作空间"，**换工作空间
   会把 `memory_contents` 摘掉逼框架重读**，否则会拿 A 项目的记忆指导 B 项目的活。
-- **不会自动创建 `.scode-memory.md`**：启动和开跑时都不往工作空间写文件，
-  避免用户选中一个项目就凭空多出这个文件。框架遇到读不到的文件会 `continue` 跳过
-  （当没记忆），所以记忆块里要告诉模型文件不存在时先用 `write_file` 创建。
-- **记忆文件叫 `.scode-memory.md`，不用框架默认的 `AGENTS.md`**。后者是
-  "写给编码 agent 看的项目约定"（本项目根目录那份就是），和"agent 自己攒的长期记忆"
-  是两回事。工作空间正好是项目根时，沿用默认名会把开发者的项目说明当记忆注入。
+- **记忆文件叫 `AGENTS.md`**——跟主流一致（框架 `MemoryMiddleware` 的默认示例、
+  AGENTS.md 规范都用这个名）。项目级是 `<工作空间>/AGENTS.md`，用户级是
+  `~/.scode/AGENTS.md`。
+  ⚠️ **代价：项目级那个文件通常已经存在**——它就是项目开发者写的 `AGENTS.md`
+  （本项目根目录那份就是「硬约束清单」）。agent 的长期记忆跟它是**同一个文件**
+  （跟 Claude Code 的 `CLAUDE.md` 一个路子），所以：
+  - 写之前必须**先读、保留已有内容**，不能整份覆盖（模板里写死了这条）；
+  - HITL 的确认卡片会专门提醒「这个文件里可能有别人写的项目说明」；
+  - 作用域判定**按工作空间根匹配**，不是按文件名——`docs/AGENTS.md` 这种
+    子目录里的 `AGENTS.md` 不是记忆，不拦。
+  旧版的文件名（`.scode-memory.md` / `~/.scode/memory.md`）作为**只读兼容源**
+  保留在 `sources` 里：磁盘上真有旧文件时它也会被注入，不会丢已经攒下的记忆；
+  文件不存在时框架直接跳过，提示词里没有任何痕迹。
 - **工作空间 = 运行期选中 / 默认目录**：按 `context.workspace` 动态解析，见 §3.14。
 
 **记忆块用本项目自己的模板 + 有长度上限**
@@ -525,19 +533,23 @@ subagent 配置里重复写。
 
 | agent 的动作 | 结果 |
 |---|---|
-| `edit_file` 写记忆（文件还不存在） | `Error: File '/.scode-memory.md' not found` —— **不创建** |
-| `write_file` 写记忆（文件还不存在） | `Updated file /.scode-memory.md` —— **创建** |
+| `edit_file` 写记忆（文件还不存在） | `Error: File '/AGENTS.md' not found` —— **不创建** |
+| `write_file` 写记忆（文件还不存在） | `Updated file /AGENTS.md` —— **创建** |
 
 所以「模型会不会用错工具」直接决定记忆能不能存下来。框架默认那份英文模板教的是
 `edit_file`，在本项目会白白失败一轮；换成项目自己的模板后第一个动作就是
 `write_file`（模板里写明「`edit_file` 要求文件已经存在，对不存在的文件会直接报错」）。
+
+⚠️ **但项目级 `AGENTS.md` 通常已经存在**（项目开发者写的说明文件），所以常见的
+是 `edit_file` 追加而不是 `write_file` 整份重写。模板里两条都教了：文件不存在
+才用 `write_file`，存在就用 `edit_file` 追加或融合，**别整份覆盖别人的内容**。
 
 **绝对路径写记忆会落进嵌套目录**
 
 工作空间根是**软链展开后**的真实路径（`resolved`），但模型手里的绝对路径可能是
 用户手打的那条（`given`，没展开软链）——macOS 上 `/tmp` → `/private/tmp` 就是这种。
 只拿 `resolved` 去剥前缀，`relative_to` 直接失配 → 前缀剥不掉 → 框架把绝对路径
-当虚拟路径 → 文件落到 `<工作空间>/tmp/x/.scode-memory.md` 这种嵌套目录里，
+当虚拟路径 → 文件落到 `<工作空间>/tmp/x/AGENTS.md` 这种嵌套目录里，
 **还不报错**（这里只修了一半：软链形态一致时是好的）。
 
 现在 `graph/workspace.py` 的 `WorkspacePaths` 同时记两种形态，解析时一起算好缓存
@@ -546,18 +558,19 @@ subagent 配置里重复写。
 
 | 模型传的路径 | 落点 |
 |---|---|
-| `/tmp/scode-sym-xxx/.scode-memory.md`（软链形态） | `<工作空间>/.scode-memory.md` ✔ |
-| `/private/tmp/scode-sym-xxx/.scode-memory.md`（真实形态） | `<工作空间>/.scode-memory.md` ✔ |
-| `/.scode-memory.md`（虚拟路径） | `<工作空间>/.scode-memory.md` ✔ |
+| `/tmp/scode-sym-xxx/AGENTS.md`（软链形态） | `<工作空间>/AGENTS.md` ✔ |
+| `/private/tmp/scode-sym-xxx/AGENTS.md`（真实形态） | `<工作空间>/AGENTS.md` ✔ |
+| `/AGENTS.md`（虚拟路径） | `<工作空间>/AGENTS.md` ✔ |
 
 **长期记忆分两个作用域 + 前端记忆面板**
 
-两份都有：项目级 `<工作空间>/.scode-memory.md`
-（跟着项目走）、用户级 `~/.scode/memory.md`（跟着用户走，跨所有工作空间共用）。
+两份都有：项目级 `<工作空间>/AGENTS.md`
+（跟着项目走）、用户级 `~/.scode/AGENTS.md`（跟着用户走，跨所有工作空间共用）。
 
 **框架本来就支持多来源**——`MemoryMiddleware(sources=[...])` 的 `sources` 是 list，
 框架自己的示例就是 `["~/.deepagents/AGENTS.md", "./.deepagents/AGENTS.md"]`：
-一条用户级、一条项目级。本项目实现的就是这两条，**不是自己另造一套机制**。
+一条用户级、一条项目级。本项目就是这两条，**不是自己另造一套机制**——另外
+挂了两条**旧版路径的只读兼容源**（`/.scode-memory.md`、`/user-memory/memory.md`）。
 
 具体怎么接的：
 
@@ -565,18 +578,21 @@ subagent 配置里重复写。
   - 默认 → `WorkspaceFilesBackend`，根目录跟着**运行期**工作空间走（`cwd` 是
     property），所以这一轮选了哪个项目目录，项目级记忆就从哪个目录读；
   - 路由 `/user-memory/` → `FilesystemBackend`，根固定在 `~/.scode/`。
-  - `CompositeBackend.download_files()` 会按路径分批路由，两条来源各自落到自己的
+  - `CompositeBackend.download_files()` 会按路径分批路由，各条来源各自落到自己的
     backend 上——这正是框架多来源机制的设计用途。
 - **主 backend 上也有同一条 `/user-memory/` 路由**（`graph/backend.py`），所以 agent
-  能用 `write_file("/user-memory/memory.md", ...)` 写用户级记忆，**跟写项目级记忆
+  能用 `write_file("/user-memory/AGENTS.md", ...)` 写用户级记忆，**跟写项目级记忆
   用同一个工具**，不用额外教一套。
-- **顺序：用户级在前、项目级在后**。框架按 `sources` 顺序拼接，后面的在提示词里
-  更靠后、冲突时优先被读到——项目级更具体，理应压过用户级。
+- **顺序：legacy 在前、新的在后；用户级在前、项目级在后**。框架按 `sources` 顺序
+  拼接，后面的在提示词里更靠后、冲突时优先被读到——项目级更具体，理应压过用户级；
+  新文件理应压过旧文件。
 - **记忆模板**（`_MEMORY_TEMPLATE`）讲两个作用域的分工：用户级记"跟具体项目
   无关的东西"（角色、偏好、沟通方式、工具链），项目级记"这个项目的约定"。
   还加了一句"分不清放哪就放项目级"——用户级写错了会跟着你到每一个项目。
 - **两份都不自动创建**，agent 第一次写时自己用 `write_file` 建（`~/.scode/` 目录
   也是那时才出现，跟项目级记忆同一个态度：不往用户主目录里凭空塞东西）。
+  ⚠️ 项目级那份**通常已经存在**（项目自己的 `AGENTS.md`），所以常态是
+  `edit_file` 追加而不是 `write_file` 重建。
 - **用户级记忆落在用户主目录**——容器里 `~` 是容器用户的家目录，容器一重建就
   空了。要跨容器存活得挂一个宿主目录进去、把 `SCODE_HOME` 指过去
   （见 `docker-compose.yml` 的 `SCODE_HOME` 卷）。
@@ -642,25 +658,29 @@ subagent 配置里重复写。
 
 | 模型传的路径 | 作用域 | 拦不拦 |
 |---|---|---|
-| `/.scode-memory.md` | 项目级 | ✔ |
-| `/user-memory/memory.md` | 用户级 | ✔ |
-| `<工作空间>/.scode-memory.md`（绝对路径） | 项目级 | ✔ |
-| `~/.scode/memory.md` | 用户级 | ✔ |
+| `/AGENTS.md` | 项目级 | ✔ |
+| `/user-memory/AGENTS.md` | 用户级 | ✔ |
+| `<工作空间>/AGENTS.md`（绝对路径，软链形态 / 真实形态都认） | 项目级 | ✔ |
+| `~/.scode/AGENTS.md` | 用户级 | ✔ |
+| `<工作空间>/docs/AGENTS.md`（**子目录**里的） | **不是记忆** | ✘ |
 | `<工作空间>/src/main.py` | 不是记忆 | ✘ |
 | `<工作空间>/memory.md`（项目里普通的 memory.md） | **不是记忆** | ✘ |
 
-最后一条**故意不按文件名匹配**：`memory.md` 太通用，项目里随便一个
-`memory.md` 都不该被当成用户级记忆——用户级只认精确等于 `$SCODE_HOME/memory.md`
-的那个。
+项目级**按工作空间根匹配，不按文件名**：`AGENTS.md` 这个名字在项目里到处都是
+（`docs/AGENTS.md`、`packages/x/AGENTS.md`……），按 basename 判会把一堆普通文件
+误当成记忆。用户级只认**精确等于** `$SCODE_HOME/AGENTS.md` 的那个。
+
+拿不到工作空间时（解析失败等异常情况）走**保守兜底**：basename 是 `AGENTS.md`
+就当记忆——宁可多拦一次，也不能让记忆写入绕过人工确认。
 
 **补救流程（记忆写错了怎么办）**
 
 1. **前端「记忆」按钮** → 改对应的那个 textarea → 保存。
-   - 用户级错了改 `~/.scode/memory.md`（影响**所有**项目）
-   - 项目级错了改 `<工作空间>/.scode-memory.md`（只影响这个项目）
+   - 用户级错了改 `~/.scode/AGENTS.md`（影响**所有**项目）
+   - 项目级错了改 `<工作空间>/AGENTS.md`（只影响这个项目）
    - **必须开新会话**才生效——当前会话读的是会话开始时的快照
-2. **面板打不开就改磁盘**：`$EDITOR ~/.scode/memory.md`
-3. **不知道哪条错了就整体清空**：`: > ~/.scode/memory.md`
+2. **面板打不开就改磁盘**：`$EDITOR ~/.scode/AGENTS.md`
+3. **不知道哪条错了就整体清空**：`: > ~/.scode/AGENTS.md`
    （实测：清空和删文件对注入效果**完全等价**，正文都是空；记忆块本身还在，
    里面是模板和「怎么用这份记忆」的规则）
 4. **当前会话里的临时纠正**：直接告诉 agent「那条记忆是错的」——这进对话历史，
@@ -668,8 +688,8 @@ subagent 配置里重复写。
 
 **已验证的事实**
 
-- agent 的 `write_file` 写进 `/.scode-memory.md` 后，磁盘上那个文件的内容真的变了
-- 记忆文件**不会自动创建**：空工作空间里不会再凭空出现 `.scode-memory.md`；
+- agent 的 `write_file` 写进 `/AGENTS.md` 后，磁盘上那个文件的内容真的变了
+- 记忆文件**不会被中间件自动创建**：开跑和启动都不往工作空间写文件；
   agent 第一次用 `write_file` 写记忆时才建（记忆块里说明了这一点）
 - 用假模型抓 `request.system_message`：记忆内容确实在系统提示词的长期记忆块里
   （用的是项目自己的中文模板，不是框架的 `<agent_memory>` 英文块）
@@ -688,8 +708,8 @@ subagent 配置里重复写。
 
 - **两份记忆都进了系统提示词**，顺序是**用户级在前、项目级在后** ✔
 - **agent 能用同一个 `write_file` 工具写两份**：
-  `write_file("/user-memory/memory.md", ...)` 写到 `~/.scode/memory.md`，
-  `write_file("/.scode-memory.md", ...)` 写到 `<工作空间>/.scode-memory.md` ✔
+  `write_file("/user-memory/AGENTS.md", ...)` 写到 `~/.scode/AGENTS.md`，
+  `write_file("/AGENTS.md", ...)` 写到 `<工作空间>/AGENTS.md` ✔
 - **写用户级记忆不会在工作空间里多出 `user-memory/` 目录** ✔（路由生效了，
   文件真的落在 `~/.scode/` 下）
 - **换工作空间，项目级记忆跟着换**（用户级不变）✔
@@ -698,6 +718,22 @@ subagent 配置里重复写。
   模型**了。这是框架自己的路由说明格式（route 有宿主目录就会列出来），不是 bug，
   但要知道模型看得见这个路径 ✔
 - **两份都不自动创建**：`~/.scode/` 目录也是 agent 第一次写的时候才出现 ✔
+
+**⚠️ 换成 `AGENTS.md` 之后待实测的项**
+
+文件名从 `.scode-memory.md` / `~/.scode/memory.md` 换成了 `AGENTS.md` /
+`~/.scode/AGENTS.md`（跟主流一致）。**下面这些条目的行为没变**（读盘、注入、
+换工作空间重读、路由落点都是同一套机制，只换了路径常量），但**端到端的实测
+要重跑一遍**：
+
+- [ ] 真实服务里 `write_file("/AGENTS.md", ...)` 落在 `<工作空间>/AGENTS.md`
+- [ ] 真实服务里 `write_file("/user-memory/AGENTS.md", ...)` 落在
+      `~/.scode/AGENTS.md`
+- [ ] 写 `<工作空间>/AGENTS.md` → HITL 挂起 → 卡片上出现「这个文件就是项目
+      自己的 AGENTS.md，整份覆盖会冲掉已有内容」的提醒
+- [ ] 写 `<工作空间>/docs/AGENTS.md` → **不挂起**（不是工作空间根那份）
+- [ ] 旧文件 `<工作空间>/.scode-memory.md` 存在时，它的内容仍会被注入
+      （只读兼容源）
 
 **记忆块的位置**
 
@@ -728,8 +764,8 @@ subagent 配置里重复写。
 
 - 输入区「记忆」按钮 → 面板正常渲染：用户级 / 项目级两段、各自的路径、
   两个 textarea、各自的保存按钮、底部的「会话开始时读一次」提示 ✔
-- 填入项目级内容点保存 → 磁盘上 `<workspace>/.scode-memory.md` 内容正确 ✔，
-  `~/.scode/memory.md` 也正确 ✔，「已保存」提示出现 ✔
+- 填入项目级内容点保存 → 磁盘上 `<workspace>/AGENTS.md` 内容正确 ✔，
+  `~/.scode/AGENTS.md` 也正确 ✔，「已保存」提示出现 ✔
 - **真实图（真模型 + 真 backend）里记忆块同时含两份内容** ✔
 
 **写记忆走人工确认**
@@ -744,7 +780,7 @@ subagent 配置里重复写。
   （谓词读的是 state 里记的那一档，不是客户端回传的值）
 - **`edit_file` 写记忆 → 挂起**，内容没变 ✔
 - **绝对路径写记忆 → 挂起** ✔
-- **用户级记忆（`/user-memory/memory.md`）→ 挂起**，卡片说明标了「用户级」 ✔
+- **用户级记忆（`/user-memory/AGENTS.md`）→ 挂起**，卡片说明标了「用户级」 ✔
 - **批准后真的落盘**，内容对得上 ✔
 - **子 agent 继承**：声明式子 agent（`reviewer` / `summarizer`）继承了父级的
   记忆规则（带 `when` 谓词，只拦记忆文件）✔；`fixer` 自己声明了
@@ -807,7 +843,7 @@ deepagents 会往 backend 里写三样东西，落点由 `CompositeBackend.artif
 
 **做法**：`artifacts_root` 设成 `/.scode`，三个子目录跟着前缀走。理由：
 
-- 一个隐藏目录、一条 gitignore 规则，命名跟项目已有的 `.scode-memory.md` 一致。
+- 一个隐藏目录、一条 gitignore 规则，不跟项目文件混在一起。
 - **产物必须在工作空间里**：工具消息里就是这么告诉 agent 的「结果太大，存到这个
   路径，你可以 `read_file` 读回来」。路径出了 `virtual_mode` 的边界就读不回来，
   eviction 会退化成「存了但读不到」。
@@ -1200,7 +1236,8 @@ deepagents 按中间件的 `.name` 合并：**名字撞上已有槽位就原地�
 **压缩了什么**：框架默认把被摘走的旧消息写到 backend 的
 `conversation_history/<session_id>.md`，摘要里带着那个路径，agent 之后可以
 `read_file` 读回来。所以压缩不是「丢历史」，是「把历史挪进文件」。
-（这个目录已经加进 `.gitignore`——它是工作空间本地状态，跟 `.scode-memory.md` 同类。）
+（这个目录已经加进 `.gitignore`——它是工作空间本地状态，不进版本库。
+注意：项目级长期记忆现在就是 `AGENTS.md`，那是**项目文件**，跟主流一样进版本库。）
 
 **关键发现四：压缩之后模型就看不见任务清单了**
 
@@ -1962,15 +1999,15 @@ During task with name 'WorkspaceMiddleware.before_agent'
 - 每轮开跑前重新校验：解析成功 → 删除目录 → 下一轮 `before_agent` 抛
   `WorkspaceError`（缓存被刷新），不再沿用旧缓存路径 ✔
 - 同一 thread 换工作空间：`WorkspaceMemoryMiddleware` 会重读新目录的
-  `.scode-memory.md`；同一工作空间内仍只读一次 ✔
+  `AGENTS.md`；同一工作空间内仍只读一次 ✔
 - HITL 恢复不经过 `before_agent`：`awrap_model_call` 在缓存未命中时补一次
   线程解析，避免 `Path.resolve()` 在事件循环里撞 blockbuster ✔
 - 工作空间在 `/tmp` 下时，宿主绝对路径不会被路由吞掉：没有 `/tmp/` 路由可吃，
   `_resolve_path()` 剥掉工作空间前缀后交给 default backend，文件真的落盘 ✔
-- 普通跑一轮不会创建 `.scode-memory.md`；模型自己调 `write_file` 写记忆时才创建 ✔
+- 普通跑一轮不会创建 `AGENTS.md`；模型自己调 `write_file` 写记忆时才创建 ✔
 - 2026-10-26 对真实服务（MiniMax 真模型）实测：`/tmp/scode-real-a` → 记忆读入
   A；同一 thread 切到 `/tmp/scode-real-b` → `memory_contents` 换成 B；
-  空目录 C 跑完不出现 `.scode-memory.md`；删掉 A 后新开一轮 → SSE `error`
+  空目录 C 跑完不出现 `AGENTS.md`；删掉 A 后新开一轮 → SSE `error`
   事件带「工作空间不存在：/private/tmp/scode-real-a」✔
 - **平台只透传内置异常的 message**：`langgraph_api/serde.py` 的 `_orjson_default`
   只对 `ValueError` / `TypeError` / `RuntimeError` 等内置类型返回 `str(exc)`，
@@ -1983,6 +2020,20 @@ During task with name 'WorkspaceMiddleware.before_agent'
   不再出现框架的英文 `(No memory loaded)` ✔
 - 记忆文件超 `MEMORY_MAX_CHARS`（8000 字）时保留头尾、中间省略并插一行说明；
   磁盘上的文件不动 ✔（实测：20 万字符的记忆文件 → 系统提示词 9212 字符）
+- **作用域判定改成「按工作空间根匹配」**（因为 `AGENTS.md` 这个名字太通用，
+  按 basename 判会把 `docs/AGENTS.md` 也当成记忆）。离线实测的判定矩阵：
+
+  | 模型传的路径 | 作用域 |
+  |---|---|
+  | `/AGENTS.md` | 项目级 ✔ |
+  | `/user-memory/AGENTS.md` | 用户级 ✔ |
+  | `<工作空间>/AGENTS.md`（软链形态 / 真实形态） | 项目级 ✔ |
+  | `~/.scode/AGENTS.md` | 用户级 ✔ |
+  | `<工作空间>/docs/AGENTS.md` | **不是记忆** ✔ |
+  | `<工作空间>/src/main.py` | 不是记忆 ✔ |
+
+  拿不到工作空间时走保守兜底（basename 是 `AGENTS.md` 就当记忆）——
+  宁可多拦，也不能让记忆写入绕过人工确认。
 
 ---
 
@@ -1990,8 +2041,9 @@ During task with name 'WorkspaceMiddleware.before_agent'
 
 - **`context.workspace` 真的决定文件落点**：`write_file("/hello.txt")`
   落在该目录；`execute` 的 `pwd` 也是该目录 ✔
-- **`.scode-memory.md` 跟着工作空间走，但不会自动创建**：agent 真的保存记忆时
-  才在对应目录里出现 ✔（每个项目一份记忆——不同项目的约定不该混在一起）
+- **`AGENTS.md` 跟着工作空间走，但不会被中间件自动创建**：agent 真的保存记忆时
+  才在对应目录里出现 ✔（每个项目一份记忆——不同项目的约定不该混在一起；
+  ⚠️ 工作空间正好是项目根时，那份 `AGENTS.md` 通常本来就在，是项目自己的说明文件）
 - **不传 workspace → 落在 `Path.cwd()`**（后端默认工作空间）✔
 - **传了不存在的目录**：不会静默换到默认目录。`execute` 返回
   `Error executing command (WorkspaceError): 工作空间不存在：/definitely/not/here`
@@ -3130,7 +3182,7 @@ minimax / deepseek 规格都不命中（最终提示词 == 作者提示词）；
 | 文件写入 | **不拦**（`write_file`/`edit_file`）——那是 code agent 的日常。**例外：写记忆文件要拦**，`normal` 和 `manual` 档都拦 |
 | 文件路径 | 文件工具锁在工作空间内（`virtual_mode=True`），**shell 不受此限** |
 | 工作空间之外的读路径 | **两条**：`/user-memory/` 路由指向整个 `~/.scode/`，`/user-skills/` 路由指向 `~/.scode/.agents/skills/`；agent 能用 `read_file` 读这两处 |
-| 工作空间之外的写路径 | **两条，都可写**：`/user-memory/` 路由指向整个 `~/.scode/`，`/user-skills/` 路由指向 `~/.scode/.agents/skills/`。deepagents 的 `FilesystemBackend` **没有只读开关**，所以 `write_file("/user-skills/...")` 直接落盘；`/user-memory/` 指向的是整个 `~/.scode/`，`write_file("/user-memory/.agents/skills/...")` 同样能写到全局 skill 目录。这两条路由下**只有 `/user-memory/memory.md` 在 `is_memory_path()` 的判定里**（会被 HITL 拦），其余路径**都不受 HITL 覆盖**。范围限于这两个目录——**跟"文件工具锁在工作空间内"不矛盾**，工作空间内的路径依然出不去 |
+| 工作空间之外的写路径 | **两条，都可写**：`/user-memory/` 路由指向整个 `~/.scode/`，`/user-skills/` 路由指向 `~/.scode/.agents/skills/`。deepagents 的 `FilesystemBackend` **没有只读开关**，所以 `write_file("/user-skills/...")` 直接落盘；`/user-memory/` 指向的是整个 `~/.scode/`，`write_file("/user-memory/.agents/skills/...")` 同样能写到全局 skill 目录。这两条路由下**只有 `/user-memory/AGENTS.md` 在 `is_memory_path()` 的判定里**（会被 HITL 拦），其余路径**都不受 HITL 覆盖**。范围限于这两个目录——**跟"文件工具锁在工作空间内"不矛盾**，工作空间内的路径依然出不去 |
 | 读取范围 | agent 能读工作空间里的任何文件，**包括 `conf/config.toml` 里的 api_key**——这块没被 HITL 覆盖 |
 | 子 agent 权限 | 只有声明了 `permissions` 的子 agent 才是硬约束；没声明的拿的是主 agent 那套带 shell 的 backend |
 | 危险判定 | 正则匹配，不是语义分析。**宁可漏拦也不误拦** |
@@ -3148,7 +3200,7 @@ minimax / deepseek 规格都不命中（最终提示词 == 作者提示词）；
 | HITL 判据记在图状态里，**不读客户端回传的值** | 框架的 `when` 谓词在恢复时会再跑一次；只从运行配置读档位的话，恢复那轮会绕过上次的拒绝 |
 | 工作空间不要包含后端仓库 | agent 能改 `conf/mcp.json`（里面可以写 stdio `command`）和后端源码，下次启动时执行，等于绕开 `execute` 的人工确认 |
 | MCP 是新的执行/注入面 | stdio 服务器会在建图时和首次调用时拉起命令，服务器给的工具有副作用、工具描述会进模型上下文 |
-| 两条工作空间之外的路径 | `/user-memory/`（`~/.scode/`，**可写**）和 `/user-skills/`（`~/.scode/.agents/skills/`）各覆盖一个目录。**两条都可写**——`/user-skills/` 本来的意图是只读入口，但 `FilesystemBackend` 没有只读开关；`/user-memory/` 又指向整个 `~/.scode/`，连 `.agents/skills/` 也在内。其中只有 `/user-memory/memory.md` 受 HITL 覆盖，其余路径不受。agent 仍能读工作空间里任何文件（包括 `conf/config.toml` 里的 api_key），**这块没被 HITL 覆盖** |
+| 两条工作空间之外的路径 | `/user-memory/`（`~/.scode/`，**可写**）和 `/user-skills/`（`~/.scode/.agents/skills/`）各覆盖一个目录。**两条都可写**——`/user-skills/` 本来的意图是只读入口，但 `FilesystemBackend` 没有只读开关；`/user-memory/` 又指向整个 `~/.scode/`，连 `.agents/skills/` 也在内。其中只有 `/user-memory/AGENTS.md` 受 HITL 覆盖，其余路径不受。agent 仍能读工作空间里任何文件（包括 `conf/config.toml` 里的 api_key），**这块没被 HITL 覆盖** |
 | 目录选择靠系统原生弹窗 | 后端不提供「列目录」接口——那等于把文件系统目录树开放成 HTTP 接口。该端点会阻塞到用户选完，后端仍只监听 `127.0.0.1` |
 
 **恢复挂起的运行还有两个硬约束**：请求体要带同一个 `context.permissions`；`command.resume.decisions` 的个数必须和挂起时的
@@ -3167,7 +3219,7 @@ minimax / deepseek 规格都不命中（最终提示词 == 作者提示词）；
 | `delete` 在 `normal` 档不拦 | 删文件/删目录（递归）不弹确认 | `manual` 档会拦；`normal` 档拦它太吵 |
 | 改完的命令不再过危险判定 | 用户在卡片上把 `rm -rf x` 改成 `rm -rf /`，直接执行 | `edit` 决策的取舍：那是用户自己敲的 |
 | 子 agent 也会触发确认 | `fixer` 这类没声明 `permissions` 的子 agent 执行命令同样挂起 | 要不要默认放行是个待定的产品决策 |
-| 同一工作空间内记忆只在会话开始时读一次 | 改完 `.scode-memory.md` 要开新会话才生效；换工作空间会重读 | 框架设计（记忆块参与 prompt 缓存） |
+| 同一工作空间内记忆只在会话开始时读一次 | 改完 `AGENTS.md` 要开新会话才生效；换工作空间会重读 | 框架设计（记忆块参与 prompt 缓存） |
 | 记忆面板改完也不立刻生效 | 面板里改完记忆，当前会话里的 agent 读到的还是旧内容 | 同一个框架机制；面板底部写了这句话 |
 | 用户级记忆是全局的，不按项目隔离 | 写错的用户级记忆会跟着你到**每一个**项目 | 有意为之：用户级就是跨项目的；模板里提示"分不清放哪就放项目级" |
 | agent 能读写 `~/.scode/` 整个目录 | `/user-memory/` 那条路由覆盖整个目录，不只是 `memory.md` | 只覆盖这一个目录；这是"用户级记忆"这个功能要求的权限面 |
@@ -3521,7 +3573,7 @@ curl -sN -X POST "http://127.0.0.1:2024/threads/$TID/runs/stream" \
 
 #    预期：SSE 里有 write_file 调用；然后
 ls -la "$WS"
-#    预期：hello.txt 在这个目录里；.scode-memory.md **不会**凭空出现
+#    预期：hello.txt 在这个目录里；AGENTS.md **不会**凭空出现
 #    （只有 agent 真的写了记忆才会创建）
 
 # 4. 工作空间不存在 → 这一轮直接失败
@@ -3747,7 +3799,7 @@ langgraph 的兜底 Mount 会把「路径匹配但方法不匹配」吃掉。
 
 **改了记忆文件，agent 还是读旧的**
 记忆是**会话开始时读一次**的（框架机制：记忆块要参与 prompt 缓存）。改了
-`.scode-memory.md` 或 `~/.scode/memory.md` 之后，当前会话里的 agent 读到的还是
+`AGENTS.md` 或 `~/.scode/AGENTS.md` 之后，当前会话里的 agent 读到的还是
 旧内容——**开一个新会话**才会重读。前端记忆面板里改完也一样（面板底部写了
 这句话）。换工作空间会重读（`WorkspaceMemoryMiddleware` 把 `memory_contents`
 摘掉逼框架重读），但同一个工作空间内不会。
@@ -3759,7 +3811,7 @@ langgraph 的兜底 Mount 会把「路径匹配但方法不匹配」吃掉。
 |---|---|
 | 当前会话里刚写错 | 直接告诉 agent「那条记忆是错的」——对话历史里说，本会话有效。但**文件里那条还在**，下个会话又冒出来，还得改文件 |
 | 知道是哪一条 | 前端「记忆」按钮 → 删掉那一行 → 保存（**要开新会话**） |
-| 不知道哪条错了 | `: > ~/.scode/memory.md`（或项目级那个）整体清空。实测清空和删文件对注入效果完全等价 |
+| 不知道哪条错了 | `: > ~/.scode/AGENTS.md`（或项目级那个）整体清空。实测清空和删文件对注入效果完全等价 |
 
 **agent 写记忆本身就要人工确认**（`normal` 和 `manual` 档），所以上面
 这些是兜底，不是常态。

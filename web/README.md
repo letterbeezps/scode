@@ -158,8 +158,8 @@ skill 清单来自 `GET /admin/skills?workspace=<当前工作空间>`，有**两
 
 | 作用域 | 路径 | 跟着谁走 |
 |---|---|---|
-| 用户级 | `~/.scode/memory.md` | 跟着用户，跨所有工作空间共用 |
-| 项目级 | `<工作空间>/.scode-memory.md` | 跟着项目 |
+| 用户级 | `~/.scode/AGENTS.md` | 跟着用户，跨所有工作空间共用 |
+| 项目级 | `<工作空间>/AGENTS.md` | 跟着项目 |
 
 读用 `GET /admin/memory`（一次读两份），写用 `PUT /admin/memory`（一次写一份）。
 
@@ -170,7 +170,7 @@ skill 清单来自 `GET /admin/skills?workspace=<当前工作空间>`，有**两
 - **两份是独立保存的** —— 两个编辑区各管各的，保存一份不影响另一份
 - **项目级跟着当前任务的工作空间走** —— 没选工作空间时写路径传的是**空串**（不是省略字段），
   后端同样退回它自己的默认工作空间
-- agent 自己写记忆走文件工具（`write_file("/user-memory/memory.md", ...)`），**要人工确认**（`normal` / `manual` 档）
+- agent 自己写记忆走文件工具（`write_file("/user-memory/AGENTS.md", ...)`），**要人工确认**（`normal` / `manual` 档）
 
 ### 模型管理：直连 `/admin/models`
 

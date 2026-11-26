@@ -8,8 +8,8 @@
  *
  * | 作用域 | 磁盘位置 | 跟着谁走 |
  * |---|---|---|
- * | `user` | `~/.scode/memory.md` | 用户，跨所有工作空间共用 |
- * | `project` | `<工作空间>/.scode-memory.md` | 项目 |
+ * | `user` | `~/.scode/AGENTS.md` | 用户，跨所有工作空间共用 |
+ * | `project` | `<工作空间>/AGENTS.md` | 项目 |
  *
  * 写用户级记忆不需要工作空间；写项目级记忆必须带 `workspace`。
  *
@@ -19,7 +19,7 @@
  * 改完，当前会话里的 agent 读到的还是旧内容——要开新会话才生效。面板里会
  * 把这句话写在脸上，免得用户以为没保存成功。
  *
- * agent 自己写记忆走的是文件工具（`write_file("/user-memory/memory.md", ...)`），
+ * agent 自己写记忆走的是文件工具（`write_file("/user-memory/AGENTS.md", ...)`），
  * 跟这个接口写的是同一批文件——两条路互不干扰，但同时改会互相覆盖。
  */
 import { isMockMode, request } from './client'

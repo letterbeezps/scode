@@ -1,9 +1,14 @@
-"""长期记忆：项目级 `.scode-memory.md` + 用户级 `~/.scode/memory.md`。
+"""长期记忆：项目级 `AGENTS.md` + 用户级 `~/.scode/AGENTS.md`。
+
+跟主流一致：agent 的长期记忆就叫 `AGENTS.md`（框架 `MemoryMiddleware` 的
+默认示例也是这个名，AGENTS.md 规范用它做「给 agent 的说明文件」）。
 
 通过 `middleware=` 挂框架的 `MemoryMiddleware`，自己指定 backend 和 sources。
 两个文件都是可选的、不自动创建；同一工作空间只在会话开始时读一次，换工作
 空间时摘掉 `memory_contents` 强制重读。没有记忆时系统提示词会提示模型用
 `write_file` 创建，而不是让 `edit_file` 打在空文件上。
+
+记忆按**整份**注入：超长的记忆文件保留头尾、中间省略，磁盘上的文件不动。
 
 细节见 AGENTS.md 第 10/19 条、`docs/backend/backend.md` §3.6。
 """
@@ -22,6 +27,8 @@ from langchain_core.runnables import RunnableConfig
 
 from stupid_code.graph.backend import WorkspaceFilesBackend
 from stupid_code.graph.paths import (
+    LEGACY_PROJECT_MEMORY_SOURCE,
+    LEGACY_USER_MEMORY_SOURCE,
     PROJECT_MEMORY_SOURCE,
     USER_MEMORY_ROUTE,
     USER_MEMORY_SOURCE,
@@ -36,9 +43,9 @@ from stupid_code.graph.workspace import default_workspace, workspace_of
 MEMORY_MAX_CHARS = 8000
 """记忆文件注入系统提示词时的字数上限。
 
-框架把记忆文件**整个**读进系统提示词，没有截断。记忆文件是 agent 自己写的
-（`edit_file` 追加），会随着对话一直涨——实测一个 20 万字符的记忆文件会把系统
-提示词撑到 20 万字符，直接把上下文窗口顶爆，这一轮 run 就废了。
+框架把记忆文件**整个**读进系统提示词，没有截断。记忆文件会随着对话一直涨
+（agent 用 `edit_file` 追加）——实测一个 20 万字符的记忆文件会把系统提示词撑到
+20 万字符，直接把上下文窗口顶爆，这一轮 run 就废了。
 
 所以这里给一个上限。超了的时候保留**头尾**、中间省略：
 
@@ -47,6 +54,10 @@ MEMORY_MAX_CHARS = 8000
 
 省掉的是中间最老实的部分。截断只影响**注入提示词的内容**，磁盘上的文件不动
 （agent 下次读到的还是完整的）。
+
+⚠️ 项目级记忆文件就是项目自己的 `AGENTS.md`——**长度是用户的事**。这里的上限
+只是防住「一个失控的文件把上下文顶爆」这种极端情况，不是给正常内容设计的
+额度。真超了要改的是文件本身（合并、删旧），不是调这个数。
 """
 
 
@@ -63,10 +74,14 @@ _MEMORY_TEMPLATE = """## 长期记忆
 
 你有两个记忆文件：
 
-- **用户级** `/user-memory/memory.md` —— 跨所有工作空间共用。记跟具体项目
+- **用户级** `/user-memory/AGENTS.md` —— 跨所有工作空间共用。记跟具体项目
   无关的东西：用户的角色、偏好、沟通方式、常用工具链。
-- **项目级** `/.scode-memory.md`（工作空间根目录）—— 只对当前项目有效。记这个
+- **项目级** `/AGENTS.md`（工作空间根目录）—— 只对当前项目有效。记这个
   项目的命令、目录约定、踩过的坑。
+
+⚠️ **`/AGENTS.md` 就是这个项目自己的 AGENTS.md**——里面可能已经有别人写的
+项目说明。你写记忆时要**保留已有内容**：先 `read_file` 读一遍，用 `edit_file`
+追加或融合，别用 `write_file` 整份覆盖掉别人的东西。
 
 规则：
 
@@ -76,6 +91,30 @@ _MEMORY_TEMPLATE = """## 长期记忆
 - **一次会话只读一次**：你在本次会话里写进去的记忆，本次会话读不到
   （也不会重新读盘），下次会话才读得到。
 - **分不清放哪就放项目级**：用户级的写错了会跟着你到每一个项目。
+
+### 怎么写：记忆不是流水日志
+
+记忆文件会**整个**进你的上下文，写得越臃肿，关键的约定越容易被淹没，
+而且没人（包括你）还读得下去。所以：
+
+- **写之前先 `read_file` 读一遍现有的记忆文件**。已经有相近的条目，就
+  **改那一条**（`edit_file`），不要追加一条重复的。
+- **新说法跟旧说法冲突时，把旧的删掉**，不要并排留着两条互相矛盾的记录。
+- **一条一事**，一条一行（或一段），别把好几件事挤成一大段。
+- 不值得记的就别记：一次性的任务、临时状态、闲聊客套、已经过时的信息。
+- **别把仓库里的文档搬进来**：目录结构、构建命令、架构说明这些该待在仓库的
+  `AGENTS.md` / `README` 里。记忆只记「跟用户和这个项目的工作方式有关」的约定。
+
+记忆文件长这样（每行一条，也可以按主题用 `##` 分组）：
+
+    - 用 pnpm，不要用 npm
+    - 回答用中文
+
+    ## 这个项目的坑
+
+    - `pnpm build` 在 CI 上要加 --no-frozen-lockfile
+
+### 记忆文件当前的内容
 
 下面是记忆文件当前的内容（为空表示还没有记忆）：
 
@@ -99,6 +138,13 @@ _MEMORY_TEMPLATE = """## 长期记忆
 框架那份是英文通用模板，且假设记忆文件一定存在（直接教模型用 `edit_file`）。
 本项目的记忆文件是可选的，所以要自己写：第一次用 `write_file`、之后才
 `edit_file`，并把「两个作用域」「可选」「一次会话读一次」这些真实语义说清楚。
+
+还加了两段本项目特有的东西：
+
+- **别覆盖已有内容**：项目级记忆文件就是项目自己的 `AGENTS.md`，里面可能
+  已经有别人写的项目说明。
+- **怎么写**：记忆是整个进上下文的，写臃肿了关键约定就被淹没了。所以要
+  「先读后写、命中就改、冲突就删旧、一条一事」，别把仓库文档搬进来。
 
 **模板里除了 `{agent_memory}` 不能再有花括号**——框架用 `str.format()` 填这个
 占位符，多一个 `{}` 就是 KeyError。
@@ -130,9 +176,9 @@ class WorkspaceMemoryMiddleware(MemoryMiddleware):
     2. **用本项目自己的记忆模板**（`_MEMORY_TEMPLATE`）替换框架的英文通用
        模板——顺带修掉"框架教模型用 `edit_file`、但文件还不存在"这个坑，
        并把两个作用域的分工讲清楚。
-    3. **给记忆内容加长度上限**（`MEMORY_MAX_CHARS`）——框架不截断，
-       记忆文件涨起来会把上下文窗口顶爆。上限是**每个来源各自算**的，
-       所以两份加起来最多 2 倍。
+    3. **给记忆内容加长度上限**（`MEMORY_MAX_CHARS`）——框架不截断，记忆文件
+       涨起来会把上下文窗口顶爆。上限是**每个来源各自算**的，所以两份加起来
+       最多 2 倍。
     """
 
     state_schema = WorkspaceMemoryState
@@ -282,12 +328,18 @@ def build_memory_middleware() -> WorkspaceMemoryMiddleware:
     自己的 backend 上——这正是框架多来源机制的设计用途。
 
     不用主 agent 那个 CompositeBackend：记忆只需要这两个文件，自己拿一份
-    更直白。两边解析出来的真实路径是同一个（`<工作空间>/.scode-memory.md`
-    和 `~/.scode/memory.md`），所以 agent 用 `write_file` / `edit_file` 写进
+    更直白。两边解析出来的真实路径是同一个（`<工作空间>/AGENTS.md`
+    和 `~/.scode/AGENTS.md`），所以 agent 用 `write_file` / `edit_file` 写进
     这些文件的内容，下次开新会话就会被读进来。
 
     这里**不创建**记忆文件：文件是可选的，agent 真的写记忆时才由它自己建
     （见模块 docstring）。
+
+    **sources 里带了两条 legacy 路径**（`/.scode-memory.md`、
+    `/user-memory/memory.md`）：旧版记忆文件改名之前攒下的内容还在磁盘上，
+    不读就等于丢了。框架读不到的文件会 `continue` 跳过（当没这回事），
+    所以绝大多数情况下 sources 里多这两条**没有任何痕迹**——只有磁盘上
+    真有旧文件时，它们才会出现在注入内容里。只读，不再往里写。
     """
     backend = CompositeBackend(
         default=WorkspaceFilesBackend(
@@ -303,9 +355,15 @@ def build_memory_middleware() -> WorkspaceMemoryMiddleware:
     )
     return WorkspaceMemoryMiddleware(
         backend=backend,
-        # 顺序：用户级在前、项目级在后。框架按 sources 顺序拼接，后面的在
-        # 提示词里更靠后、冲突时优先被读到——项目级更具体，理应压过用户级。
-        sources=[USER_MEMORY_SOURCE, PROJECT_MEMORY_SOURCE],
+        # 顺序：legacy 在前、新的在后；用户级在前、项目级在后。框架按
+        # sources 顺序拼接，后面的在提示词里更靠后、冲突时优先被读到——
+        # 项目级更具体，理应压过用户级，新文件理应压过旧文件。
+        sources=[
+            LEGACY_USER_MEMORY_SOURCE,
+            LEGACY_PROJECT_MEMORY_SOURCE,
+            USER_MEMORY_SOURCE,
+            PROJECT_MEMORY_SOURCE,
+        ],
         # 用本项目自己的模板替换框架那份英文通用模板
         system_prompt=_MEMORY_TEMPLATE,
         # 与框架自己挂 MemoryMiddleware 时的行为一致：给记忆块加缓存断点，

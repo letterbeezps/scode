@@ -410,10 +410,12 @@ Accept: text/event-stream
   **非只读的 MCP 工具也一样**（`mcp__{服务器}__{工具}`）：`manual` 档下只给
   `approve` / `reject`，不给 `edit`——参数结构由服务器 schema 管（2026-10-26 review 后）
 - **写记忆文件也会挂起**：`write_file` / `edit_file` 的目标是
-  `.scode-memory.md`（项目级）或 `memory.md`（用户级，`~/.scode/`）时，
+  `AGENTS.md`（项目级，工作空间根的那份）或 `AGENTS.md`（用户级，`~/.scode/`）时，
   `normal` 和 `manual` 档都挂起，只给 `approve` / `reject`。
   **不给 `edit`**——前端能改的只是 `file_path`（路径），改路径不等于改内容。
-  写普通文件不受影响（谓词只看路径，不看工具名）
+  写普通文件不受影响（谓词只看路径，不看工具名）。
+  ⚠️ 项目级那份**就是项目自己的 `AGENTS.md`**，可能已经有别人写的项目说明——
+  整份覆盖会冲掉它们，确认卡片上会提醒；`docs/AGENTS.md` 这种子目录里的**不挂起**
 - `context.permissions`：**建议原样带回同一个档位**。后端的拦截判定在
   恢复时会再跑一次——不过判定读的是**图状态里记的那一档**（开跑时写下的），
   客户端回传的值变了也不会改变判定。仍然建议原样带回，让恢复这一轮跟发起那一轮
@@ -782,8 +784,8 @@ agent 的长期记忆有**两个作用域**：
 
 | 作用域 | 磁盘位置 | 跟着谁走 |
 |---|---|---|
-| `user` | `~/.scode/memory.md`（`$SCODE_HOME` 可改） | 用户，跨所有工作空间共用 |
-| `project` | `<工作空间>/.scode-memory.md` | 项目 |
+| `user` | `~/.scode/AGENTS.md`（`$SCODE_HOME` 可改） | 用户，跨所有工作空间共用 |
+| `project` | `<工作空间>/AGENTS.md` | 项目 |
 
 这两个文件就是 agent 读进系统提示词的长期记忆（见 `stupid_code/graph/memory.py`）。
 下面的端点让前端**看和改**它们——记忆本来只在磁盘上，网页版用户想看一眼得开终端。
@@ -809,13 +811,13 @@ agent 的长期记忆有**两个作用域**：
   "workspace": "/Users/me/projects/demo",
   "user": {
     "scope": "user",
-    "path": "/Users/me/.scode/memory.md",
+    "path": "/Users/me/.scode/AGENTS.md",
     "exists": true,
     "content": "# 用户级记忆\n\n- 注释用中文\n"
   },
   "project": {
     "scope": "project",
-    "path": "/Users/me/projects/demo/.scode-memory.md",
+    "path": "/Users/me/projects/demo/AGENTS.md",
     "exists": false,
     "content": ""
   }
@@ -826,6 +828,8 @@ agent 的长期记忆有**两个作用域**：
 - `workspace` 是后端**回显**的：它把软链展开了（macOS 的 `/tmp` → `/private/tmp`），
   跟 agent 看到的工作空间是同一个。
 - 路径也是展开软链后的真实路径。
+- ⚠️ **项目级记忆文件就是项目自己的 `AGENTS.md`**，里面可能已经有别人写的项目
+  说明。`PUT` 是**整份替换**（`content` 是全文），保存前看清内容。
 
 **响应 `400`** — 工作空间不合法：`{"error": "工作空间不存在：/Users/me/nope"}`
 
@@ -856,7 +860,7 @@ agent 的长期记忆有**两个作用域**：
 ```json
 {
   "scope": "project",
-  "path": "/Users/me/projects/demo/.scode-memory.md",
+  "path": "/Users/me/projects/demo/AGENTS.md",
   "bytes": 42,
   "exists": true
 }

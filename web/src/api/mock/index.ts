@@ -583,7 +583,7 @@ export const mockAdminModels = {
  * - 写空内容 = 清空文件（文件留着，只是没内容）
  * - 写项目级记忆没带 workspace → 400，中文原因
  */
-const mockUserMemory = { path: '/Users/1token/.scode/memory.md', content: '' }
+const mockUserMemory = { path: '/Users/1token/.scode/AGENTS.md', content: '' }
 const mockProjectMemories = new Map<string, { path: string; content: string }>()
 
 const MOCK_DEFAULT_WS = '/Users/1token/Desktop/project/stupid-code'
@@ -603,7 +603,7 @@ export const mockAdminMemory = {
       },
       project: {
         scope: 'project',
-        path: project?.path ?? `${ws || MOCK_DEFAULT_WS}/.scode-memory.md`,
+        path: project?.path ?? `${ws || MOCK_DEFAULT_WS}/AGENTS.md`,
         exists: (project?.content.length ?? 0) > 0,
         content: project?.content ?? '',
       },
@@ -626,7 +626,7 @@ export const mockAdminMemory = {
       const message = '写项目级记忆需要带 workspace'
       throw new ApiError(message, 400, { error: message })
     }
-    const path = `${ws}/.scode-memory.md`
+    const path = `${ws}/AGENTS.md`
     mockProjectMemories.set(ws, { path, content: input.content })
     return {
       scope: 'project',

@@ -45,7 +45,7 @@ deepagents 会把三类东西写进 backend：
 
 **默认是工作空间根目录**——也就是直接落在用户的项目里，冒出三个顶层目录。本项目
 把它们收拢到 `/.scode/` 下：一个隐藏目录、一条 gitignore 规则，而且跟项目已有的
-`.scode-memory.md` 命名一致。
+`.scode/` 命名一致。
 
 **必须留在工作空间里**：agent 要能 `read_file` 把落盘的内容读回来（工具消息里就是
 这么告诉它的）。挪到工作空间外面的话路径出了 `virtual_mode` 的边界，eviction 就
@@ -141,7 +141,7 @@ def build_backend() -> CompositeBackend:
     - `inherit_env=True`：shell 继承当前进程的环境变量。默认是空环境，
       PATH 是空的，`uv` / `python` / `node` 这些全都找不到。
     - `/user-memory/` 路由到用户级记忆目录（`~/.scode/`）：agent 用
-      `write_file("/user-memory/memory.md", ...)` 就能写用户级记忆，跟写项目级
+      `write_file("/user-memory/AGENTS.md", ...)` 就能写用户级记忆，跟写项目级
       记忆用同一个工具。**这是工作空间之外的一条写路径**，只覆盖这一个目录。
     - `/user-skills/` 路由到全局 skill 目录（`~/.scode/.agents/skills/`）：agent
       用 `read_file("/user-skills/<skill>/SKILL.md", ...)` 就能读全局 skill 的

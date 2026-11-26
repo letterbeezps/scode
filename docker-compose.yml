@@ -22,7 +22,7 @@
 # 后端**代码**来自镜像（/app），不随 workspace 变动——框架按 `__file__`
 # 定位这些目录，源码和配置的位置必须稳定。
 #
-# 用户级记忆本来在 ~/.scode/memory.md，容器里 `~` 是 /root——容器一重建就空了。
+# 用户级记忆本来在 ~/.scode/AGENTS.md，容器里 `~` 是 /root——容器一重建就空了。
 # 所以挂一个宿主目录进去（默认 ./stupid_code/data/user-memory，已 gitignore），
 # 容器里用 SCODE_HOME 指过去。
 #

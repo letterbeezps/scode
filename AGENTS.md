@@ -98,7 +98,9 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 
 10. **长期记忆用 `middleware=` 挂 `MemoryMiddleware`，别用 `create_deep_agent(memory=...)`**——`memory=` 给的是框架
     那份默认行为：英文通用模板、**不截断**、换工作空间不重读。另有四条：**文件不自动创建**；**用本项目的中文模板**；
-    **8000 字上限**；**文件名 `.scode-memory.md`**。*→ §3.6*
+    **8000 字上限**；**文件名 `AGENTS.md`**（跟主流一致：项目级 `<工作空间>/AGENTS.md`、用户级 `~/.scode/AGENTS.md`）。
+    ⚠️ 项目级那个文件**就是项目自己的 `AGENTS.md`**，里面可能已经有别人写的项目说明——写之前先读、保留原有内容。
+    *→ §3.6*
 
 11. **端口锁死 2024，被占用就启动失败**——`langgraph dev` 自己会换端口，就绪检查只轮询 2024，会打到旧服务上**误报"已就绪"**
     （前端连旧代码，像"改了没生效"）。**绝不自动换端口**，前端默认就连 2024。*→ §3.8 · §9*
@@ -137,9 +139,11 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 18. **agent 自己的中间产物收在 `<工作空间>/.scode/`**。① **`artifacts_root` 只有 `CompositeBackend` 认**——受限子 agent 的
     backend 要包一层无路由的 CompositeBackend，**别改回裸 `FilesystemBackend`**；② **产物路径必须留在工作空间里**。*→ §3.7*
 
-19. **长期记忆分两个作用域**（项目级 `<工作空间>/.scode-memory.md`、用户级 `~/.scode/memory.md`）。**写记忆要走人工确认**
+19. **长期记忆分两个作用域**（项目级 `<工作空间>/AGENTS.md`、用户级 `~/.scode/AGENTS.md`）。**写记忆要走人工确认**
     （`normal` 和 `manual` 档）——**写记忆是唯一被 HITL 拦下的"影响未来所有会话"的写路径**，代码写错当场能改，记忆写错会一直影响
     后面每个会话，且没人知道它什么时候写错的；判据只看路径、**纯字符串不碰 FS**（`graph/permissions.py` 的 `is_memory_path()`）。
+    ⚠️ 项目级那个文件**就是项目自己的 `AGENTS.md`**，里面可能已经有别人写的项目说明——`write_file` 整份覆盖会冲掉它们，
+    确认卡片上会提醒；判据**按工作空间根匹配**（不是按文件名），`docs/AGENTS.md` 这种子目录里的不算。
     ⚠️ **全局 skill 目录同样"影响未来所有会话"，但没被拦**——见 Security 一节。*→ §3.6*
 
 20. **skill 分两个作用域**（全局 `~/.scode/.agents/skills/`、项目级 `<工作空间>/.agents/skills/`——目录名是 `.agents` 不是
@@ -289,7 +293,7 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 - **MCP 是一个新的执行/注入面**。**只配信任的服务器**；`conf/mcp.json` 不入库，仓库只提供 `conf/mcp.example.json`
 - **文件工具有两条工作空间之外的路径**：`/user-memory/`（`~/.scode/`，**可写**）和 `/user-skills/`（`~/.scode/.agents/skills/`）。
   **两条都能写**——`/user-skills/` 本来的意图是只读入口，但 `FilesystemBackend` 没有只读开关；`/user-memory/` 又指向整个 `~/.scode/`，
-  连 `.agents/skills/` 也在内。**这两条路由下只有 `/user-memory/memory.md` 这个记忆文件本身在 `is_memory_path()` 的判定里**
+  连 `.agents/skills/` 也在内。**这两条路由下只有 `/user-memory/AGENTS.md` 这个记忆文件本身在 `is_memory_path()` 的判定里**
   （写它会被 HITL 拦）；其余路径——`/user-skills/...`、`/user-memory/.agents/skills/...`、`/user-memory/` 下的其他文件——
   **都不在判定里，不受 HITL 覆盖**。agent 仍能读工作空间里任何文件（包括 `conf/config.toml` 里的 api_key），
   **这块也没被 HITL 覆盖**

@@ -4,8 +4,8 @@ agent 的长期记忆有两份（见 `graph/memory.py`）：
 
 | 作用域 | 真实文件 | 跟着谁走 |
 |---|---|---|
-| 用户级 | `~/.scode/memory.md` | 用户（跨所有工作空间） |
-| 项目级 | `<工作空间>/.scode-memory.md` | 项目 |
+| 用户级 | `~/.scode/AGENTS.md` | 用户（跨所有工作空间） |
+| 项目级 | `<工作空间>/AGENTS.md` | 项目 |
 
 这个接口把两份都暴露出来：**看**（GET）和**改**（PUT）。
 
@@ -15,7 +15,7 @@ agent 的长期记忆有两份（见 `graph/memory.py`）：
 开终端翻工作空间。有了这个接口，记忆面板（前端 `components/memory/`）就能
 直接把内容显示出来、编辑完写回去。
 
-agent 自己写记忆走的是文件工具（`write_file("/user-memory/memory.md", ...)`），
+agent 自己写记忆走的是文件工具（`write_file("/user-memory/AGENTS.md", ...)`），
 跟这个接口写的是同一批文件，两条路互不干扰。
 
 ## 并发与一致性
@@ -26,6 +26,8 @@ agent 自己写记忆走的是文件工具（`write_file("/user-memory/memory.md
   要生效得开新会话。
 - agent 在会话里写记忆的同时你在这里改，会互相覆盖（后写的赢）。
   这是「两个都是普通文件写者」的必然结果，不是 bug。
+- ⚠️ **项目级记忆文件就是项目自己的 `AGENTS.md`**，里面可能已经有别人写的
+  项目说明。这里是**整份替换**（PUT 的 content 是全文），保存前看清内容。
 """
 
 from __future__ import annotations

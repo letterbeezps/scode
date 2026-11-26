@@ -62,7 +62,7 @@ flowchart LR
 
   subgraph Local["本机"]
     WS["工作空间（运行期参数）"]
-    Mem["~/.scode/memory.md<br/>工作空间/.scode-memory.md"]
+    Mem["~/.scode/AGENTS.md<br/>工作空间/AGENTS.md"]
     Sk["skills 目录"]
     MCP["MCP 服务器"]
     DB["SQLite + .langgraph_api 索引"]
@@ -231,7 +231,7 @@ fork 会继承父 agent 的**全部中间件**。后果是父级的模型切换�
 
 `middleware=build_memory_middleware()` 挂 `MemoryMiddleware` 的子类（`graph/memory.py:267`），不用 `create_deep_agent(memory=...)`——框架那份是英文模板、不截断、换工作空间不重读。本项目四条规则：
 
-- 两个作用域：项目级 `<工作空间>/.scode-memory.md`、用户级 `~/.scode/memory.md`。
+- 两个作用域：项目级 `<工作空间>/AGENTS.md`、用户级 `~/.scode/AGENTS.md`。
 - 文件不自动创建；中文模板；注入上限 8000 字，超出保留头 2/3 + 尾 1/3（`graph/memory.py:36`、`:231`）——只截断注入的内容，磁盘文件不动。
 - 换工作空间时重读；同一工作空间内只在会话开始时读一次（记忆块参与 prompt 缓存，每轮重读会让缓存失效）。
 - 写记忆走人工确认（见 §2.3）。

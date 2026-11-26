@@ -2,8 +2,8 @@
 
 | 内容 | 虚拟路径 | 真实位置 | 跟着谁走 |
 |---|---|---|---|
-| 项目级记忆 | `/.scode-memory.md` | `<工作空间>/.scode-memory.md` | 工作空间 |
-| 用户级记忆 | `/user-memory/memory.md` | `$SCODE_HOME/memory.md` | 用户 |
+| 项目级记忆 | `/AGENTS.md` | `<工作空间>/AGENTS.md` | 工作空间 |
+| 用户级记忆 | `/user-memory/AGENTS.md` | `$SCODE_HOME/AGENTS.md` | 用户 |
 | 全局 skill | `/user-skills/<名字>/SKILL.md` | `$SCODE_HOME/.agents/skills/` | 用户 |
 
 这个模块是这些路径的**单一事实源**：backend 要用它建路由，memory / skill
@@ -26,24 +26,50 @@ SCODE_HOME_ENV = "SCODE_HOME"
 USER_MEMORY_DIRNAME = ".scode"
 """用户级目录的默认名字。"""
 
-USER_MEMORY_FILENAME = "memory.md"
-"""用户级记忆文件名。"""
+USER_MEMORY_FILENAME = "AGENTS.md"
+"""用户级记忆文件名。
+
+跟主流一致：agent 的长期记忆就叫 `AGENTS.md`（框架 `MemoryMiddleware` 的
+默认示例也是这个名，AGENTS.md 规范用它做「给 agent 的说明文件」）。
+放在 `$SCODE_HOME` 下 → `~/.scode/AGENTS.md`。
+"""
+
+LEGACY_USER_MEMORY_FILENAME = "memory.md"
+"""旧版用户级记忆文件名。**只读兼容**，不再写入。"""
 
 USER_MEMORY_ROUTE = "/user-memory/"
 """用户级记忆的虚拟路径前缀。
 
 主 backend 把文件操作路由到 `$SCODE_HOME`，agent 就能用
-`write_file("/user-memory/memory.md", ...)` 写用户级记忆。
+`write_file("/user-memory/AGENTS.md", ...)` 写用户级记忆。
 """
 
-MEMORY_FILENAME = ".scode-memory.md"
-"""项目级记忆文件名。点开头 = 本地状态文件，通常进 .gitignore。"""
+MEMORY_FILENAME = "AGENTS.md"
+"""项目级记忆文件名。跟主流一致：项目根的 `AGENTS.md` 就是给 agent 的说明。
+
+⚠️ **它通常已经存在**——项目开发者写的项目说明就在这个文件里。agent 的
+长期记忆跟它是同一个文件（跟 Claude Code 的 `CLAUDE.md` 一个路子），所以
+写之前必须先读、保留已有内容。HITL 的确认卡片会提醒这件事。
+"""
+
+LEGACY_MEMORY_FILENAME = ".scode-memory.md"
+"""旧版项目级记忆文件名。**只读兼容**，不再写入。
+
+点开头 = 本地状态文件，通常进 `.gitignore`。改用 `AGENTS.md` 之后它不再是
+主路径，留着只为不丢已经攒下来的记忆。
+"""
 
 PROJECT_MEMORY_SOURCE = f"/{MEMORY_FILENAME}"
 """项目级记忆的虚拟路径，以工作空间为根解析。"""
 
+LEGACY_PROJECT_MEMORY_SOURCE = f"/{LEGACY_MEMORY_FILENAME}"
+"""旧版项目级记忆的虚拟路径（只读兼容）。"""
+
 USER_MEMORY_SOURCE = f"{USER_MEMORY_ROUTE}{USER_MEMORY_FILENAME}"
 """用户级记忆的虚拟路径，走主 backend 的同名路由。"""
+
+LEGACY_USER_MEMORY_SOURCE = f"{USER_MEMORY_ROUTE}{LEGACY_USER_MEMORY_FILENAME}"
+"""旧版用户级记忆的虚拟路径（只读兼容）。"""
 
 GLOBAL_SKILLS_ROUTE = "/user-skills/"
 """全局 skill 的虚拟路径前缀。
@@ -78,6 +104,11 @@ def user_memory_dir() -> Path:
 def user_memory_path() -> Path:
     """用户级记忆文件的全路径。"""
     return user_memory_dir() / USER_MEMORY_FILENAME
+
+
+def legacy_user_memory_path() -> Path:
+    """旧版用户级记忆文件的全路径（只读兼容）。"""
+    return user_memory_dir() / LEGACY_USER_MEMORY_FILENAME
 
 
 def global_skills_dir() -> Path:

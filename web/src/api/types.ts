@@ -464,8 +464,8 @@ export interface ModelDeleteResult {
 /**
  * 记忆的作用域。
  *
- * - `user`：用户级，跨所有工作空间共用（磁盘上 `~/.scode/memory.md`）
- * - `project`：项目级，只对当前工作空间有效（`<工作空间>/.scode-memory.md`）
+ * - `user`：用户级，跨所有工作空间共用（磁盘上 `~/.scode/AGENTS.md`）
+ * - `project`：项目级，只对当前工作空间有效（`<工作空间>/AGENTS.md`）
  */
 export type MemoryScope = 'user' | 'project'
 

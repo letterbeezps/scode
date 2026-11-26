@@ -72,7 +72,7 @@ scode 固定传 `--no-reload`（reload 会监视工作空间，agent 写文件�
 | [graph/subagent_policy.py](graph/subagent_policy.py) | 子 agent 策略：合并父级 `interrupt_on`、给声明了 `permissions` 的子 agent 换无 shell backend、不继承 MCP 工具、把 `mode="interrupt"` 翻译成 `interrupt_on` |
 | [graph/workspace.py](graph/workspace.py) | 工作空间：解析 `context.workspace`；每轮开跑前校验（线程里）并刷新缓存；`WorkspaceMiddleware` 把绝对路径写进系统提示词 |
 | [graph/run_context.py](graph/run_context.py) | 一次 run 的结构化上下文：`workspace` / `permissions` / `model` / `skills`（`context_schema`）；平台按它过滤 context，中间件读 `runtime.context` |
-| [graph/memory.py](graph/memory.py) | 长期记忆：读**项目级**（工作空间根的 `.scode-memory.md`）和**用户级**（`~/.scode/memory.md`）两份，**不自动创建**（没记忆就当空的），装成 `MemoryMiddleware` 挂进 `middleware=` |
+| [graph/memory.py](graph/memory.py) | 长期记忆：读**项目级**（工作空间根的 `AGENTS.md`）和**用户级**（`~/.scode/AGENTS.md`）两份，**不自动创建**（没记忆就当空的），装成 `MemoryMiddleware` 挂进 `middleware=` |
 | [graph/paths.py](graph/paths.py) | 路径落点的单一事实源：用户级目录（`$SCODE_HOME`）、记忆文件名与虚拟路径、`/user-memory/` 和 `/user-skills/` 路由前缀 |
 | [graph/skills.py](graph/skills.py) | skill：两个来源（**全局** `~/.scode/.agents/skills/` 是静态常量、**项目级** `<工作空间>/.agents/skills/` 走运行期虚拟路径）；用户勾选的 skill 由 `context.skills` 送来，正文钉进上下文；换工作空间或换勾选都重读 |
 | [graph/compaction.py](graph/compaction.py) | `/compaction` 手动压缩历史 + 摘要用当前选中的模型；`.name` 报成框架自带那份的公开别名，顶掉而不是叠加 |
@@ -115,12 +115,12 @@ scode 固定传 `--no-reload`（reload 会监视工作空间，agent 写文件�
 > 该供应商的连接信息。文件不存在 = 不配置子 agent。字段说明见
 > `../docs/backend/backend.md` 的 §3.4。
 >
-> 长期记忆有**两个作用域**：项目级在工作空间根的 `.scode-memory.md`（跟着项目走），
-> 用户级在 `~/.scode/memory.md`（跟着用户走，跨所有工作空间共用，目录由
+> 长期记忆有**两个作用域**：项目级在工作空间根的 `AGENTS.md`（跟着项目走），
+> 用户级在 `~/.scode/AGENTS.md`（跟着用户走，跨所有工作空间共用，目录由
 > `$SCODE_HOME` 决定）。**都不会自动创建**（避免往用户选的项目、或者用户主目录里
 > 凭空塞文件），每次新会话开始时由 `MemoryMiddleware` 读进系统提示词；
 > **同一工作空间内只读一次，换工作空间会重新读**。agent 自己用 `write_file` 写
-> （用户级走 `/user-memory/memory.md` 这条虚拟路径）——**写记忆要人工确认**
+> （用户级走 `/user-memory/AGENTS.md` 这条虚拟路径）——**写记忆要人工确认**
 > （`normal` 和 `manual` 档，判据只看路径，写普通文件不受影响）。前端有个记忆
 > 面板能看和改它们（`GET/PUT /admin/memory`）。细节见
 > `../docs/backend/backend.md` 的 §3.6。
@@ -165,7 +165,7 @@ scode 固定传 `--no-reload`（reload 会监视工作空间，agent 写文件�
 - 子 agent 配置在项目根 `conf/subagents.toml`，同样改完要重启服务（子 agent 在 `graph/agent.py` 导入时构建一次）。`model` 必须是 `config.toml` 里配过的供应商 + 其 `models` 白名单里的模型名。
 - MCP 配置在项目根 `conf/mcp.json`（不入库，从 `conf/mcp.example.json` 复制），**改完要重启服务**（工具在建图时静态注册，跟 `conf/subagents.toml` 一样）。连接参数里的任何字符串都可以写 `${VAR}`，从进程环境展开，别写死密钥。每个服务器一条长会话（有状态服务器不会被重置）；MCP 工具只有异步实现（本地脚本 `graph.invoke()` 调它会抛 `NotImplementedError`）；声明了 `permissions` 的只读子 agent 不继承 MCP 工具；`manual` 档下非只读的 MCP 工具也要人工确认。
 - 长期记忆用 `middleware=` 挂 `MemoryMiddleware`，**不要用 `create_deep_agent(memory=...)`**：后者只能用框架那份默认行为——英文通用模板、不截断、换工作空间不重读。
-- **同一工作空间内记忆只在会话开始时读一次**：改了 `.scode-memory.md` 要开新会话（新建 thread）才生效；**换工作空间会重新读**（`WorkspaceMemoryMiddleware` 记着上次的工作空间）。
+- **同一工作空间内记忆只在会话开始时读一次**：改了 `AGENTS.md` 要开新会话（新建 thread）才生效；**换工作空间会重新读**（`WorkspaceMemoryMiddleware` 记着上次的工作空间）。
 - **backend 是真实磁盘 + 本机 shell**（`graph/backend.py`）。agent 能读工作空间里的任何文件
   （包括 `conf/config.toml` 里的 api_key），`execute` 能跑任意命令——所以**执行命令前有人工确认**
   （`graph/permissions.py`）：按 `context.permissions` 的档位决定拦不拦

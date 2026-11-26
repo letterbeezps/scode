@@ -34,8 +34,10 @@ conf/mcp.json
 # SQLite 持久化数据（checkpoint + store）
 stupid_code/data/
 
-# agent 长期记忆（工作空间本地状态文件，点开头不进版本库）
+# agent 长期记忆（旧版文件名，已改成 AGENTS.md；留着是为了不误提交旧文件）
 .scode-memory.md
+# 新的项目级记忆就是项目自己的 AGENTS.md —— 那是项目文件，跟主流一样进版本库，
+# 不要 ignore 它。
 
 # agent 自己的中间产物（工作空间本地状态，点开头不进版本库）：
 #   .scode/conversation_history/   压缩对话历史时被摘走的旧消息
