@@ -25,6 +25,7 @@ from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 
+from stupid_code.graph.memory_compact import COMPACTION_STATE_KEY, describe_compaction
 from stupid_code.graph.paths import (
     LEGACY_MEMORY_FILENAME,
     LEGACY_PROJECT_MEMORY_SOURCE,
@@ -459,6 +460,41 @@ def _describe_mcp(server: str) -> Callable[[dict[str, Any], Any, Any], str]:
     return describe
 
 
+def should_interrupt_compaction(request: ToolCallRequest) -> bool:
+    """整理长期记忆（`compact_memory` 工具）要不要先问人。
+
+    **跟写记忆同一个档位规则**：`auto` 不拦（"不要打断我"），`normal` 和
+    `manual` 都拦。
+
+    理由跟 `should_interrupt_memory` 一样：折叠是**机器改记忆**——它把用户级
+    记忆里较早的条目换成摘要，摘要可能失真，而且错了没人知道（记忆会一直
+    影响后面每个会话）。所以要让人在卡片上看到「原来 N 条 → 折叠后 M 条」
+    和折叠后的全文再决定。
+
+    **没有待写结果就不拦**：折叠结果不在状态里（不是通过 `/compact-memory`
+    触发的，或内容不多没折）时，工具自己会返回「没有待写入的折叠结果」——
+    没什么要确认的，弹张空卡只会让人白点一次。
+
+    档位从 **state 里记的那一档**读（见 `_level_of`），不用客户端回传的值——
+    恢复时谓词会再跑一次，必须给出同样的答案。判「有没有结果」也读 state：
+    恢复时状态从 checkpoint 里读出来，跟中断时是同一份。
+    """
+    state = request.state or {}
+    prepared = state.get(COMPACTION_STATE_KEY)
+    if not isinstance(prepared, dict) or prepared.get("status") != "ready":
+        return False
+    return _level_of(request) != LEVEL_AUTO
+
+
+def _describe_compaction(tool_call: dict[str, Any], state: Any, runtime: Any) -> str:
+    """整理记忆的确认卡片说明：折叠前后对比 + 折叠后的全文。
+
+    折叠结果在图状态里（`memory_compact.py` 算好写进去的），说明函数直接从
+    state 取——不自己重算一遍，免得两处算出来的不是一回事。
+    """
+    return describe_compaction(state)
+
+
 def build_interrupt_on(
     mcp_tools: list[BaseTool] | None = None,
 ) -> dict[str, InterruptOnConfig]:
@@ -473,6 +509,8 @@ def build_interrupt_on(
       副作用不经过 shell，光拦 `execute` 就等于留了另一扇门。
     - **写记忆文件**（`write_file` / `edit_file`）：`normal` 和 `manual` 档都拦，
       但**只拦目标是记忆文件的那次调用**——写代码不受影响。
+    - **整理长期记忆**（`compact_memory`）：机器把用户级记忆里较早的条目换成
+      摘要，跟写记忆同一个档位规则。
 
     **不拦文件写入类工具**（`write_file` / `edit_file`）：那是 code agent 的
     日常，动辄就拦等于没法干活；真正不可逆的是删除和 shell 命令。
@@ -512,6 +550,13 @@ def build_interrupt_on(
             "allowed_decisions": ["approve", "reject"],
             "when": should_interrupt_memory,
             "description": _describe_memory,
+        },
+        # 整理长期记忆：机器把用户级记忆里较早的条目换成摘要。
+        # 跟写记忆同一个档位规则——`auto` 不拦，其余都拦。
+        "compact_memory": {
+            "allowed_decisions": ["approve", "reject"],
+            "when": should_interrupt_compaction,
+            "description": _describe_compaction,
         },
     }
 

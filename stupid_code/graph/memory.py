@@ -114,6 +114,8 @@ _MEMORY_TEMPLATE = """## 长期记忆
 
     - `pnpm build` 在 CI 上要加 --no-frozen-lockfile
 
+用户发 `/compact-memory` 可以让你整理这份记忆（把较早的条目合并成摘要）。
+
 ### 记忆文件当前的内容
 
 下面是记忆文件当前的内容（为空表示还没有记忆）：

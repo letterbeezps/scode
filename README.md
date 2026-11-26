@@ -16,7 +16,7 @@
 - **后端**（`stupid_code/`）—— 基于 Deep Agents + LangGraph 的 Agent Server，真实磁盘 + 本机 shell，`uv run scode` 起在 `127.0.0.1:2024`
 - **前端**（`web/`）—— 独立的 Vite + React SPA，5173，通过 HTTP 调后端
 
-agent 能读写工作空间里的文件、跑 shell、多轮对话、流式输出、模型思考（可折叠的「思考过程」）、子 agent 委派、跨会话长期记忆、危险命令人工确认、运行期切模型、手动压缩历史、加载 skill、问用户、任务清单、`/goal` 目标模式。
+agent 能读写工作空间里的文件、跑 shell、多轮对话、流式输出、模型思考（可折叠的「思考过程」）、子 agent 委派、跨会话长期记忆、危险命令人工确认、运行期切模型、手动压缩历史、手动整理长期记忆、加载 skill、问用户、任务清单、`/goal` 目标模式。
 
 **当前状态**：后端能力均已落地，前端已连真后端完成整轮对话。
 
@@ -154,6 +154,7 @@ result = agent.invoke({"messages": "Research LangGraph and write a summary"})
 - **持久状态分两处，缺一不可** —— thread 索引在工作空间的 `.langgraph_api/`，checkpoint / store 在 `stupid_code/data/langgraph.db`（已 gitignore，删掉即重置历史）。
 - **人工确认拦 `execute` 和 `delete`** —— 普通文件类工具（`write_file` / `edit_file`）不拦，那是 code agent 的日常；**写记忆文件除外**（`normal` / `manual` 档都拦），`delete` 删目录是递归的、跟 `rm -rf` 等价，所以也拦，但只在 `manual` 档拦（`normal` 档太吵）。
 - **记忆分两级** —— 项目级在工作空间根的 `AGENTS.md`，用户级在 `~/.scode/AGENTS.md`。**改完要开新会话才生效**。写记忆要人工确认（`normal` / `manual` 档）——记忆写错了会一直影响后面每个会话。
+- **记忆只增不减，`/compact-memory` 手动整理** —— 记忆文件是 agent 自己追加的日志，越攒越长，早期的约定会被淹没。输入框敲 `/compact-memory` 让 agent 把用户级记忆里较早的条目合并成摘要（最近的保留原文），**写之前给你看折叠结果并要确认**，原文件先备份到 `~/.scode/.memory-backups/`。**只折用户级**，项目级 `AGENTS.md` 一律不动（那里面可能混着别人写的项目说明）；内容不多就直接返回，不调模型、不挂起、不写盘。
 - **skill 分两个作用域** —— 全局 `~/.scode/.agents/skills/`，项目级 `<工作空间>/.agents/skills/`。输入框敲 `/` 混着命令和 skill，**选 skill 是勾选**（不发消息），勾中的全文钉进对话上下文。
 - **agent 的中间产物收在工作空间的 `.scode/` 里** —— 被压缩掉的对话历史、超大的工具结果、二进制块都在这下面，已 gitignore，agent 需要时能 `read_file` 读回来。
 - **API key 走 `conf/config.toml`**，已 gitignore，别硬编码进代码。
@@ -163,7 +164,7 @@ result = agent.invoke({"messages": "Research LangGraph and write a summary"})
 - **旧回合的思考不重发给模型** —— 发请求前会剥掉历史里的思考块（最后一条 assistant 消息保留，协议要求原样回传），输入 token 不再被思考撑爆。**图状态里的原消息不动**，前端刷新页面照样能还原「思考过程」。
 - **长任务里思考块默认收起** —— 只有「模型正在想的这一段」是展开的，其余折叠着；点开可以看模型的原始推理。
 
-更多硬约束见 [`AGENTS.md`](AGENTS.md)（31 条，每条一句结论 + 一句原因）。
+更多硬约束见 [`AGENTS.md`](AGENTS.md)（32 条，每条一句结论 + 一句原因）。
 思考预算 / 输出上限 / 续跑 / 剥思考的机制和实测数据 → [`docs/backend/backend.md`](docs/backend/backend.md) §3.18。
 
 ---

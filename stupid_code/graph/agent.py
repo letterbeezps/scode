@@ -13,6 +13,7 @@ from stupid_code.graph.goal import build_goal_middleware
 from stupid_code.graph.goal_flow import apply_goal_flow_policy, build_goal_flow_middlewares
 from stupid_code.graph.mcp import load_mcp_tools
 from stupid_code.graph.memory import build_memory_middleware
+from stupid_code.graph.memory_compact import build_memory_compaction_middleware
 from stupid_code.graph.model_switch import (
     ChatModelSwitchMiddleware,
     apply_model_switch_policy,
@@ -208,6 +209,13 @@ graph = create_deep_agent(
         # rubric 之后框架那个 before_agent 才跑，它要看到新 rubric 才会重置
         # 评分簿记。
         *build_goal_flow_middlewares(default_model),
+        # 整理长期记忆：用户发 /compact-memory 时，把用户级记忆里较早的条目
+        # 折叠成摘要（内容不多就直接返回，不调模型）。
+        #
+        # **位置必须在记忆中间件前面**：它也往系统提示词里追加一块，排在后面
+        # 就会把记忆块挤到最后一块之外——记忆块的位置是 prompt-caching 断点
+        # 落的地方（见 AGENTS.md 第 9、21 条）。
+        build_memory_compaction_middleware(backend, default_model),
         build_memory_middleware(),
         RepeatedCallMiddleware(),
         # 回合被输出上限截断时的兜底：续跑一次，别让整轮对话就此断掉。

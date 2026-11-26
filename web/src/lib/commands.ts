@@ -9,9 +9,10 @@
  * - **skill**（`/<skill 名>`）：**不是消息**。选中它只是把这个 skill 勾进
  *   本次对话（勾选的会被钉进上下文），输入框里的文字不动。
  *
- * 后端认哪个命令：见后端 `stupid_code/graph/compaction.py` 的 `COMPACTION_COMMAND`
- * 和 `stupid_code/graph/goal.py` 的 `GOAL_COMMAND`。两边的字面量要一致，
- * 改一边记得改另一边。
+ * 后端认哪个命令：见后端 `stupid_code/graph/compaction.py` 的 `COMPACTION_COMMAND`、
+ * `stupid_code/graph/goal.py` 的 `GOAL_COMMAND` 和
+ * `stupid_code/graph/memory_compact.py` 的 `COMPACT_MEMORY_COMMAND`。两边的字面量
+ * 要一致，改一边记得改另一边。
  */
 import type { SkillInfo, SkillScope } from '../api/types'
 
@@ -49,6 +50,13 @@ export const SLASH_COMMANDS: SlashCommand[] = [
       '把这次要做的事当成目标发出去：agent 先读仓库起草验收标准，你审过之后才开工，交付前按标准逐条核验',
     kind: 'command',
     takesArgument: true,
+  },
+  {
+    command: '/compact-memory',
+    title: '整理长期记忆',
+    description:
+      '把用户级记忆里较早的条目合并成摘要，最近的保留原文。写入前会给你看折叠结果并要确认',
+    kind: 'command',
   },
 ]
 

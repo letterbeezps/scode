@@ -345,6 +345,17 @@ Accept: text/event-stream
   `stupid_code/graph/compaction.py` 的 `COMPACTION_COMMAND`。
   压缩掉的旧对话会落到工作空间的 `.scode/conversation_history/<session_id>.md`，
   agent 之后可以用 `read_file` 读回来
+- 正文恰好是 **`/compact-memory`** 时，后端会整理**用户级长期记忆**
+  （`~/.scode/AGENTS.md`）：把较早的条目合并成摘要，最近的保留原文。
+  - 这是**用户手动触发**的：平时模型看不到 `compact_memory` 工具
+  - **只折用户级**，项目级 `<工作空间>/AGENTS.md` 一律不动
+  - **内容不多就直接返回**（不调模型、不挂起）：模型回一句「记忆内容不多，
+    暂时不需要整理」
+  - 要折的时候走 **HITL**：图挂起等审批，卡片上是「原来 N 条 → 折叠后 M 条」
+    + 折叠后全文；批准后写回（先备份到 `~/.scode/.memory-backups/`），拒绝就
+    不动文件
+  - 认哪个命令见 `stupid_code/graph/memory_compact.py` 的
+    `COMPACT_MEMORY_COMMAND`
 
 > **服务端处理顺序**（细节见 `docs/backend/backend.md` §3.17）：
 > ① 先校验调用方是否同时传了非空的 `config.configurable` 和 `context`，是则 400；

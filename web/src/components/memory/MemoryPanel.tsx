@@ -179,6 +179,11 @@ export function MemoryPanel({ workspace, onClose }: Props) {
             <code className="font-mono">write_file</code>
             往这两个文件里写，两边同时改会互相覆盖（后写的赢）。
           </p>
+          <p className="mt-1 text-[11px] leading-relaxed text-fg-muted">
+            记忆攒多了？在对话里发
+            <code className="font-mono">/compact-memory</code>
+            让 agent 把较早的条目合并成摘要——写入前会给你看折叠结果并要确认。
+          </p>
         </div>
       </div>
     </div>
