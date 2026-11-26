@@ -1,8 +1,14 @@
 /**
  * 消息列表（前端设计文档 4.1）。
  *
- * 流式生成中的 pendingMessage 单独渲染在末尾，且不参与历史列表的 memo，
- * 否则每来一个 token 都要重算整条消息的渲染结果。
+ * 流式生成中的 pendingMessage 单独渲染在末尾。历史消息组件自带
+ * `React.memo`（见 AssistantMessage / UserMessage）：pendingMessage 每批
+ * 增量都会变，列表随之重渲染，但没有 memo 的话**所有历史消息**都会跟着
+ * 重画一遍（每条里的 markdown 都要重新解析）——长对话下这是卡顿的主因。
+ *
+ * 增量的合并节奏在 store 里（conversationStore 的 streamBuffer）：
+ * 平台的 messages 档给的是累计快照，一个长思考能吐上千个分片，
+ * 逐个分片都 setState 一次会把主线程打满。
  */
 import { ArrowDown, Loader2 } from 'lucide-react'
 import type { Message } from '../../api/types'

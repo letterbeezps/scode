@@ -4,6 +4,7 @@
  * 顺序来自 Message.parts，而不是把 content 和 tool_calls 平铺渲染——
  * 模型是先说一段话、再调工具、再接着说，这样才读得下去。
  */
+import { memo } from 'react'
 import { Ban } from 'lucide-react'
 import type { Message } from '../../api/types'
 import { MarkdownContent } from './markdown/MarkdownContent'
@@ -20,7 +21,7 @@ interface Props {
   streaming?: boolean
 }
 
-export function AssistantMessage({ message, streaming }: Props) {
+function AssistantMessageInner({ message, streaming }: Props) {
   const lastIndex = message.parts.length - 1
 
   return (
@@ -42,7 +43,22 @@ export function AssistantMessage({ message, streaming }: Props) {
           }
           if (part.kind === 'thinking') {
             return (
-              <ThinkingBlock key={`thinking-${index}`} text={part.text} streaming={streaming} />
+              <ThinkingBlock
+                key={`thinking-${index}`}
+                text={part.text}
+                /**
+                 * 只有「模型正在想的这一段」才展开——也就是它是最后一个片段时。
+                 *
+                 * 一次运行里模型可能想几十回，每一回都留一个思考块。展开的
+                 * 思考块会把自己的全文渲染进 DOM——实测一次 28 回合的会话，
+                 * DOM 里同时躺着 135,608 字符的思考文本，每来一批增量都要
+                 * 重排重绘一遍，页面卡成幻灯片（长任务 183ms/s，收起后 26ms/s）。
+                 *
+                 * 思考片段后面一旦跟了别的片段（工具卡片、正文），说明这个回合
+                 * 已经过去了 → 收起；下一个回合的思考片段到达时再展开新的那个。
+                 */
+                streaming={streaming && index === lastIndex}
+              />
             )
           }
           if (part.kind === 'approval') {
@@ -108,3 +124,13 @@ export function AssistantMessage({ message, streaming }: Props) {
     </div>
   )
 }
+
+/**
+ * 用 memo 包一层。
+ *
+ * 流式生成时每来一批增量，消息列表都会重渲染。没有 memo 的话，
+ * **所有历史消息**都会被重画一遍——每条里的 markdown 都要重新解析，
+ * 思考块那一大段文本也要重新 diff。历史消息的 `message` 引用是不变的，
+ * memo 直接跳过；pendingMessage 每批都是新对象，照样重渲染（这正是要的）。
+ */
+export const AssistantMessage = memo(AssistantMessageInner)

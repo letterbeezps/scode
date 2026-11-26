@@ -1,8 +1,9 @@
+import { memo } from 'react'
 import type { Message } from '../../api/types'
 import { isSlashCommand } from '../../lib/commands'
 import { MarkdownContent } from './markdown/MarkdownContent'
 
-export function UserMessage({ message }: { message: Message }) {
+function UserMessageInner({ message }: { message: Message }) {
   // 斜杠命令渲染成「命令气泡」——`/compaction` 显示成一句普通聊天看着像在说胡话
   if (isSlashCommand(message.content)) {
     return (
@@ -25,3 +26,10 @@ export function UserMessage({ message }: { message: Message }) {
     </div>
   )
 }
+
+/**
+ * 用 memo 包一层：流式生成时每来一批增量消息列表都会重渲染，
+ * 用户消息的 `message` 引用不变，没必要跟着重画（markdown 重新解析不便宜）。
+ * 详见 AssistantMessage 里同样的说明。
+ */
+export const UserMessage = memo(UserMessageInner)

@@ -247,6 +247,97 @@ function patchPending(fn: (msg: Message) => Message): void {
   )
 }
 
+/**
+ * 流式增量的合并缓冲。
+ *
+ * 平台的 `messages` 档给的是**累计快照**：模型想得越久，每个分片里带的
+ * 「到目前为止的全文」就越长，分片数也越多——一次长思考能吐上千个分片。
+ *
+ * 逐个分片都 setState 一次的话，主线程会被打满：每次 setState 都会让
+ * 消息列表重渲染，历史消息连同 markdown 全量重新解析（见 MessageList 的
+ * memo 说明）。所以这里把分片按到达顺序攒起来，按 STREAM_FLUSH_MS 合并
+ * 一批再落进 pendingMessage——渲染次数从「分片数」降到「每秒 20 次」。
+ *
+ * **顺序要留着**：思考和正文是交替出现的，分成两个缓冲会把「先想后说」
+ * 的顺序弄丢。所以用一个有序的片段数组，同类的相邻片段合并。
+ */
+/**
+ * 流式增量的合并节奏。
+ *
+ * **为什么不是「每个分片一次」**：平台的 `messages` 档给的是累计快照，
+ * 一次长思考能吐上千个分片，逐个 setState 会把主线程打满（实测 26 秒里
+ * 96 个长任务、最长 261ms，页面卡成幻灯片）。
+ *
+ * **为什么不是更长的节奏**：实测 50ms 和 100ms 的长任务数量差不多
+ * （40 vs 45 个 / 24 秒）——瓶颈是「把攒下来的内容画出去」这件事本身，
+ * 不是刷新多频繁。刷新再慢也省不掉那一次绘制，刷新太快只会让绘制排队。
+ * 所以取 50ms：更新更连贯，成本一样。
+ */
+const STREAM_FLUSH_MS = 50
+
+interface StreamSegment {
+  kind: 'text' | 'thinking'
+  text: string
+}
+
+let streamBuffer: StreamSegment[] = []
+let flushTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 把缓冲里的片段并进 pendingMessage */
+function flushStreamBuffer(): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  const segments = streamBuffer
+  streamBuffer = []
+  if (segments.length === 0) return
+
+  patchPending((msg) => {
+    const parts = [...msg.parts]
+    let content = msg.content
+
+    for (const segment of segments) {
+      const last = parts[parts.length - 1]
+      if (last && last.kind === segment.kind) {
+        parts[parts.length - 1] = { kind: segment.kind, text: last.text + segment.text }
+      } else {
+        parts.push({ kind: segment.kind, text: segment.text })
+      }
+      // 只有正文进 content，思考不进（content 是这条消息的「正文」）
+      if (segment.kind === 'text') content += segment.text
+    }
+
+    return { ...msg, content, parts }
+  })
+}
+
+/** 攒一个分片，并安排一次合并刷新 */
+function pushStreamSegment(kind: StreamSegment['kind'], text: string): void {
+  if (!text) return
+  const last = streamBuffer[streamBuffer.length - 1]
+  if (last && last.kind === kind) {
+    last.text += text
+  } else {
+    streamBuffer.push({ kind, text })
+  }
+
+  if (flushTimer !== null) return
+  flushTimer = setTimeout(() => {
+    flushTimer = null
+    flushStreamBuffer()
+  }, STREAM_FLUSH_MS)
+}
+
+/** 丢掉缓冲（切换会话、新一轮开始时） */
+function resetStreamBuffer(): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  streamBuffer = []
+}
+
 /** 把 pendingMessage 落位；没有内容就只清状态 */
 function commitPendingMessage(): void {
   useConversationStore.setState((prev) => {
@@ -727,32 +818,14 @@ interface RunHandlerOptions {
 function createRunHandlers(threadId: string, options: RunHandlerOptions = {}): RunHandlers {
   return {
     onToken(chunk) {
-      patchPending((msg) => {
-        const parts = [...msg.parts]
-        const last = parts[parts.length - 1]
-        // token 只会接在上一个文本片段后面，接在工具卡片后面说明该起新段了
-        if (last && last.kind === 'text') {
-          parts[parts.length - 1] = { kind: 'text', text: last.text + chunk }
-        } else {
-          parts.push({ kind: 'text', text: chunk })
-        }
-        return { ...msg, content: msg.content + chunk, parts }
-      })
+      // 先进缓冲，按节奏合并落进 pendingMessage（见 pushStreamSegment）
+      pushStreamSegment('text', chunk)
     },
 
     onThinking(chunk) {
-      patchPending((msg) => {
-        const parts = [...msg.parts]
-        const last = parts[parts.length - 1]
-        // 思考和正文是分开的两段：思考增量接在上一段思考后面，
-        // 后面跟着别的片段（正文 / 工具卡片）就另起一段。
-        if (last && last.kind === 'thinking') {
-          parts[parts.length - 1] = { kind: 'thinking', text: last.text + chunk }
-        } else {
-          parts.push({ kind: 'thinking', text: chunk })
-        }
-        return { ...msg, parts }
-      })
+      // 思考和正文一样先进缓冲——但**不能跟正文合到同一段**，
+      // 缓冲里按到达顺序分段，顺序不会丢。
+      pushStreamSegment('thinking', chunk)
     },
 
     onToolCall(call: ToolCall) {
@@ -902,6 +975,9 @@ function createRunHandlers(threadId: string, options: RunHandlerOptions = {}): R
 
     onEnd() {
       cancelCurrentRun = null
+      // **先把缓冲里没落下的分片倒进 pendingMessage**，再落位——
+      // 否则最后一批增量会随着 pendingMessage 一起被丢掉。
+      flushStreamBuffer()
       const state = useConversationStore.getState()
 
       // 图挂起等人确认 / 等人回答 / 等人审阅：消息先不落位，等用户处理完
@@ -1012,6 +1088,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     if (get().isGenerating) get().cancelRun()
 
     // 切线程先清掉上一条线程的全局 pending，读到的 state 会重新决定要显示什么
+    resetStreamBuffer()
     set({
       activeThreadId: id,
       error: null,
@@ -1252,6 +1329,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       })
       .catch(() => {})
 
+    // 新一轮开始：把上一轮可能残留的缓冲片段丢掉（正常情况下 onEnd 已经冲干净了）
+    resetStreamBuffer()
     cancelCurrentRun = streamRun(threadId, text, runOptions, createRunHandlers(threadId))
   },
 

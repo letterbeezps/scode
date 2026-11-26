@@ -4,21 +4,37 @@
  * 思考内容来自模型的 reasoning（Anthropic 的 thinking 块），
  * 后端开了思考预算（conf/config.toml 的 [models.thinking]）才会有。
  *
- * 展开策略：流式生成中默认展开——能看着它一段段长出来；
- * 这一轮结束后收起，正文才读得下去。想再看就点一下标题行。
+ * 展开策略：**当前模型回合**默认展开——能看着它一段段长出来；
+ * 下一个回合开始（`streaming` 变 false）就收起。
+ *
+ * **为什么「下一个回合开始」就要收起**：一次运行里模型可能想几十回，
+ * 每一回都留一个思考块。展开的思考块会把自己的全文渲染进 DOM——
+ * 实测一次 28 回合的会话，DOM 里同时躺着 135,608 字符的思考文本，
+ * 每来一批增量都要重排重绘一遍，页面卡成幻灯片。只留当前回合展开，
+ * DOM 里的思考文本就只剩一份。
  */
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { Brain, ChevronRight } from 'lucide-react'
 import { cn } from '../../lib/cn'
 
 interface Props {
   text: string
-  /** 流式生成中：默认展开 */
+  /** 当前模型回合正在生成：默认展开 */
   streaming?: boolean
 }
 
-export function ThinkingBlock({ text, streaming }: Props) {
-  const [expanded, setExpanded] = useState(streaming ?? false)
+function ThinkingBlockInner({ text, streaming }: Props) {
+  /**
+   * 展开与否由「用户点没点过」和「是不是当前回合」共同决定：
+   *
+   * - 没点过 → 跟着 `streaming` 走：当前回合展开，下一个回合开始就收起；
+   * - 点过 → 听用户的：手动收起就一直收起，手动展开就一直展开。
+   *
+   * 这样不用在 effect 里 setState（那是「渲染期派生」的另一条路），
+   * 也不会出现「effect 里 setState 触发二次渲染」的连锁。
+   */
+  const [toggled, setToggled] = useState<boolean | null>(null)
+  const expanded = toggled ?? (streaming ?? false)
 
   if (!text) return null
 
@@ -26,7 +42,7 @@ export function ThinkingBlock({ text, streaming }: Props) {
     <div className="my-2 overflow-hidden rounded-lg border border-line bg-surface/60">
       <button
         type="button"
-        onClick={() => setExpanded((value) => !value)}
+        onClick={() => setToggled(!expanded)}
         aria-expanded={expanded}
         className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-surface"
       >
@@ -49,3 +65,9 @@ export function ThinkingBlock({ text, streaming }: Props) {
     </div>
   )
 }
+
+/**
+ * 用 memo 包一层：思考块后面接了工具卡片时，前面的思考块不用跟着重画
+ * （正文动辄上万字，重画一次不便宜）。
+ */
+export const ThinkingBlock = memo(ThinkingBlockInner)
