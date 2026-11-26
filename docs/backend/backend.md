@@ -51,6 +51,10 @@
 | 25 | execute 默认超时 600 秒 | §3.23 |
 | 26 | 验收标准进主 agent 上下文 | §3.24 |
 | 27 | `/goal` 四段式流程 | §3.25 |
+| 28 | 输出额度 ≠ 思考预算（共用 max_tokens） | §3.18 |
+| 29 | 回合被截断要续跑 | §3.18 |
+| 30 | 历史里的思考块发模型前剥掉 | §3.18 |
+| 31 | 流式增量要合并 | §3.18 |
 | Security | 安全姿态总表 | §5 |
 | Security | 每条姿态的理由 | §5.1 |
 | Security | 已知缺口（都是「已知的边界」） | §6 |
@@ -2312,7 +2316,9 @@ During task with name 'WorkspaceMiddleware.before_agent'
 ```toml
 # conf/config.toml
 [models.thinking]
-# 键是 "供应商名:模型名"，值是思考预算（token）。缺省 / 0 = 不开。
+# 键是 "供应商名:模型名"。值有两种写法：
+#   "供应商名:模型名" = 1024                                  # 只给思考预算
+#   "供应商名:模型名" = { budget = 1024, max_tokens = 16384 }  # 预算 + 输出上限
 "minimax:MiniMax-M3" = 1024
 
 [models.providers.minimax.extra_body]
@@ -2320,9 +2326,20 @@ During task with name 'WorkspaceMiddleware.before_agent'
 interleaved_thinking = true
 ```
 
-代码位置：`config/model.py` 的 `_thinking_budget()` / `_apply_thinking()` / `_extra_body()`，
-都在 `build_model_by_spec()` 里生效。思考预算和 extra_body 都进了模型缓存键，
+代码位置：`config/model.py` 的 `_thinking_config()` / `_apply_thinking()` / `_extra_body()`，
+都在 `build_model_by_spec()` 里生效。思考预算、输出上限和 extra_body 都进了模型缓存键，
 改配置不用重启后端（运行期切模型那条路径每次都重读 config.toml，见 §3.10）。
+
+**输出上限为什么要单独配**
+
+anthropic 协议下 `max_tokens` 是「**思考 + 正文**共用」的一份额度：思考花掉多少，
+正文就少多少。合成一档时模型很容易思考到把额度用光，响应以
+`stop_reason=max_tokens` 收尾——正文一个字没有，工具调用也没有。
+
+而 agent 循环的终止条件是「模型这一轮没有工具调用」：这一轮被截断，循环就没有
+下一步，**整轮运行就在这里结束**。界面上表现为「思考块还在长，然后突然就结束了」。
+
+只给预算时，输出上限按 `max(预算 + 8192, 4096)` 算——思考之外至少给正文留够位置。
 
 **关键取舍**
 
@@ -2334,11 +2351,45 @@ interleaved_thinking = true
   它走模型客户端的 `extra_body` 选项（anthropic / openai SDK 都认），字段会并进 JSON body。
 - **openai 协议配了思考预算直接报错**，不静默忽略。官方是 `reasoning_effort`（枚举档位），
   第三方端点又是各自的私有字段，这里不猜——配了就告诉用户这个预算对这个模型不生效。
-- **思考预算 ≤ max_tokens 的两倍**。Anthropic 要求 `budget_tokens < max_tokens`，
-  给小了输出额度会被思考挤掉，所以开了思考时 `max_tokens = max(4096, 预算 × 2)`。
 - **同时订阅 `updates` 和 `messages` 的代价是同一段文本会来两遍**：
   `updates` 给的是完整正文，`messages` 给的是逐块增量。前端归一化层负责去重
   （见前端 `web/src/api/events.ts` 的 `sawLiveText`）。
+
+**回合被截断时的续跑**（`graph/truncated_turn.py`）
+
+`TruncatedTurnMiddleware` 挂在 middleware 列表的**最里层**：模型这一轮被输出上限
+截断时，把被截断的那一轮**原样当上下文喂回去**、额度翻倍，让模型**接着想下去**。
+
+```
+第 1 次: 额度 9216  stop=max_tokens  in=247   out=9216   ← 思考吃光额度
+第 2 次: 额度 18432 stop=end_turn    in=9469  out=2318   ← 接着想完，正常收尾
+```
+
+比重跑一次划算得多：重跑要从头再想一遍，续跑只补上没想完的那部分。
+
+- **带工具调用的回合不喂**：assistant 回合里的 tool_use 后面缺 tool_result，API 直接 400
+  （实测：MiniMax 端点报 `tool result's tool id(c1) not found`）。这种情况只放大额度重发。
+- **续跑失败退回被截断的那次响应**，不炸掉整轮。
+- 最多续跑 2 次，额度每次翻倍，上限是初始额度的 4 倍。
+
+**历史里的思考块在发模型前被剥掉**（`graph/thinking_history.py`）
+
+`ThinkingHistoryMiddleware` 把历史里（除最后一条 assistant 消息外）的 thinking /
+reasoning 块剥掉，**只影响发给模型的请求**。
+
+- **最后一条 assistant 消息的思考块保留**：anthropic 协议要求带工具调用的那一轮
+  思考块原样回传（带签名，改了会报错）。更早的回合不需要——旧回合的思考块会被忽略。
+- **图状态里的原始消息不动**：思考块照样留在 checkpoint 里，前端刷新页面照样能还原
+  「思考过程」给人看。这只是不让模型读自己的旧内心戏。
+- **压缩阈值按剥完的规模算**（`CompactionMiddleware._should_summarize` 里重算 token 数），
+  不然阈值按含思考的虚高数字算，等于凭空少一半。
+
+**摘要那一步关掉思考**（`graph/compaction.py`）
+
+摘要模型是开着思考的，而 MiniMax 那类不执行 `budget_tokens` 的端点会把输出额度全花在
+思考上——实测思考 9,785 token 才轮得到正文，额度 4,096 时摘要一个字都没有。
+**历史被替换成残缺的摘要，后面的对话等于失忆**。所以摘要用一个 `thinking` 置空的
+模型副本，并单独给 8,192 的输出额度。
 
 **SSE 三档事件（实测）**
 
@@ -2353,6 +2404,12 @@ interleaved_thinking = true
 - **`messages` 模式给的是累计快照，不是增量**。同一个块的内容每来一次都是
   「到目前为止的全文」——直接追加会把同一段话重复 N 遍。前端要自己跟上一份比、
   算出真正的增量。
+- **`max_tokens` 和思考预算是共用的一份额度**，思考写完就没正文了。见上面「输出上限
+  为什么要单独配」。
+- **别指望 `budget_tokens` 能限制思考量**：实测 MiniMax 的 Anthropic 兼容端点
+  **不执行**它——配 1024，模型照样思考上万 token，`max_tokens` 才是它真正的天花板。
+  同一个问题实测：`max_tokens=4096` → 思考 18,078 字符后被截断；`max_tokens=32768`
+  → 思考 65,825 字符后正常出正文。
 - **MiniMax 带工具时不给 `interleaved_thinking`，思考会被静默丢掉**：
   不报错、请求 200、响应里就是没有 thinking 块。带工具时不给这个字段，
   `thinking` 参数形同虚设；给了才有。**排查「开了思考却看不到思考」先看这里。**
@@ -2363,9 +2420,14 @@ interleaved_thinking = true
   `{"type":"thinking","thinking":"...","signature":"..."}` 直接放进 `AIMessage.content`；
   langchain 标准 content_blocks 那一面叫 `{"type":"reasoning","reasoning":"..."}`。
   两种形态前端都认。
+  ⚠️ **但 content 的形状不固定**：响应里只有一段文本时 `content` 是**字符串**，
+  有 thinking / tool_use 块时才是**块列表**——解析时两种都要认。
 - **模型自己决定要不要思考**。MiniMax-M3 带工具时同一请求连发多次，可能这次想、下次不想
   （实测 4 次里 1 次有思考）。这是模型行为，不是配置没生效——
   没开思考预算时**一次都没有**。所以界面上「有时有思考块、有时没有」是正常的。
+- **前端一个分片一次 setState 会打满主线程**。累计快照 + 上千个分片 = 每次
+  setState 都重渲染整条消息列表（历史消息的 markdown 全量重解析）。前端按 ~50ms
+  合并一批再落 `pendingMessage`，历史消息组件上 `React.memo`。
 
 **已验证的事实（2026-11-01 对真实服务 + MiniMax-M3）**
 
@@ -2380,6 +2442,20 @@ interleaved_thinking = true
 | 前端正文 | 逐块流式出现，不再整段到达 ✔ |
 | 开思考会不会影响多轮工具调用 | 不影响（开 / 关两种配置下多轮行为一致） |
 | `openai` 协议配了思考预算 | 构建模型时抛 `ConfigError`，提示该协议不支持 ✔ |
+
+**已验证的事实（2026-11-26 对真实端点 + MiniMax-M3）**
+
+| 验证项 | 结果 |
+|---|---|
+| 端点接受的 `max_tokens` 上限 | 4096 / 8192 / 9216 / 16384 / 32768 / 65536 全部 200 ✔ |
+| 端点认不认 `budget_tokens` | **不认**：配 1024，`max_tokens=4096` 时思考了 4,095 token 照样被截断 |
+| 被截断的回合能不能当上下文喂回去 | 能 ✔：第二轮 `end_turn`，思考 9,785 token + 正文 9,563 字 |
+| 截断续跑（`TruncatedTurnMiddleware`） | 第 1 次 `max_tokens` 截断 → 第 2 次 `end_turn`，整轮不再中断 ✔ |
+| 带工具调用的被截断回合能不能喂回去 | **不能**：API 报 `tool result's tool id(c1) not found`（400） |
+| 剥掉历史里的思考块 | 更早的回合剥空、最后一条保留；**图状态里的原消息不受影响** ✔ |
+| 思考在历史里的占比 | 实测一条会话 113 条消息：思考 154,354 字符 / 正文 87,748 字符（**63.8%**） |
+| 剥掉之后输入 token | 同一条会话的 `in_tokens` 从 24,262 涨到 80,543（不剥的话每轮都在涨） |
+| 前端渲染开销（实测，26 秒的流式输出） | 修复前：96 个长任务、最长 261ms、DOM 里 135,608 字符的思考文本全展开；<br>修复后：40 个、最长 90ms、思考文本收起（详见前端设计文档 §7.1.1） |
 
 ### 3.19 子 agent 会话 transcript（子 agent 的独立会话页）
 

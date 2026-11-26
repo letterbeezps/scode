@@ -16,7 +16,7 @@
 - **后端**（`stupid_code/`）—— 基于 Deep Agents + LangGraph 的 Agent Server，真实磁盘 + 本机 shell，`uv run scode` 起在 `127.0.0.1:2024`
 - **前端**（`web/`）—— 独立的 Vite + React SPA，5173，通过 HTTP 调后端
 
-agent 能读写工作空间里的文件、跑 shell、多轮对话、流式输出、子 agent 委派、跨会话长期记忆、危险命令人工确认、运行期切模型、手动压缩历史、加载 skill、问用户、任务清单、`/goal` 目标模式。
+agent 能读写工作空间里的文件、跑 shell、多轮对话、流式输出、模型思考（可折叠的「思考过程」）、子 agent 委派、跨会话长期记忆、危险命令人工确认、运行期切模型、手动压缩历史、加载 skill、问用户、任务清单、`/goal` 目标模式。
 
 **当前状态**：后端能力均已落地，前端已连真后端完成整轮对话。
 
@@ -31,6 +31,12 @@ agent 能读写工作空间里的文件、跑 shell、多轮对话、流式输�
 | 持久化 | SQLite（`stupid_code/data/langgraph.db`）+ 平台侧 thread 索引 |
 
 Deep Agents / LangChain / LangGraph 三层的关系、这套框架白送哪些能力 → [`docs/learning-path.md`](docs/learning-path.md)
+
+### 界面
+
+<img src="assets/scode-ui.jpg" alt="scode 网页界面：左侧是按工作空间分组的任务列表，右侧是对话区" width="960">
+
+左边是任务列表（按工作空间分组），右边是对话区：模型的「思考过程」折叠块、工具调用（`ls`）和工具结果、正在流式输出的正文都在这儿。
 
 ---
 
@@ -67,6 +73,9 @@ protocol = "anthropic"                  # 只支持 anthropic / openai
 base_url = "https://api.minimax.cn/anthropic"
 api_key = "sk-..."
 models = ["MiniMax-M3", "MiniMax-M3.1-Flash"]
+
+[models.thinking]                       # 思考预算，缺省 = 不开思考
+"minimax:MiniMax-M3" = 1024             # 或 { budget = 1024, max_tokens = 16384 }
 ```
 
 供应商和模型也可以在网页端「设置 → 模型管理」里改。改 `conf/config.toml` **不需要重启**后端（切换对话模型那条路径每次调用都重读），只有改「后端启动时带的默认模型」才要重启。
@@ -149,8 +158,13 @@ result = agent.invoke({"messages": "Research LangGraph and write a summary"})
 - **agent 的中间产物收在工作空间的 `.scode/` 里** —— 被压缩掉的对话历史、超大的工具结果、二进制块都在这下面，已 gitignore，agent 需要时能 `read_file` 读回来。
 - **API key 走 `conf/config.toml`**，已 gitignore，别硬编码进代码。
 - **别给 `create_deep_agent()` 传 `checkpointer`** —— `langgraph dev` 会直接抛 ValueError（持久化由平台接管）。
+- **思考和正文共用一份输出额度** —— anthropic 协议下 `max_tokens` 是「思考 + 正文」的天花板，思考花掉多少正文就少多少；`budget_tokens` 在 MiniMax 端点**不生效**（配 1024 也照样思考上万 token），所以能控住思考量的只有 `max_tokens`。只给预算时输出上限按「预算 + 8192」算。
+- **回合被输出上限截断时，后端会续跑而不是重跑** —— 把被截断的那轮原样当上下文喂回去、额度翻倍，让模型接着想完（最多续跑 2 次，上限 4 倍）。**带工具调用的回合不能续跑**（回传缺 tool_result，API 直接 400），那种情况下长任务仍可能提前结束。
+- **旧回合的思考不重发给模型** —— 发请求前会剥掉历史里的思考块（最后一条 assistant 消息保留，协议要求原样回传），输入 token 不再被思考撑爆。**图状态里的原消息不动**，前端刷新页面照样能还原「思考过程」。
+- **长任务里思考块默认收起** —— 只有「模型正在想的这一段」是展开的，其余折叠着；点开可以看模型的原始推理。
 
-更多硬约束见 [`AGENTS.md`](AGENTS.md)（27 条，每条一句结论 + 一句原因）。
+更多硬约束见 [`AGENTS.md`](AGENTS.md)（31 条，每条一句结论 + 一句原因）。
+思考预算 / 输出上限 / 续跑 / 剥思考的机制和实测数据 → [`docs/backend/backend.md`](docs/backend/backend.md) §3.18。
 
 ---
 
