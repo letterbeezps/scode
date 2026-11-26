@@ -155,6 +155,7 @@ result = agent.invoke({"messages": "Research LangGraph and write a summary"})
 - **人工确认拦 `execute` 和 `delete`** —— 普通文件类工具（`write_file` / `edit_file`）不拦，那是 code agent 的日常；**写记忆文件除外**（`normal` / `manual` 档都拦），`delete` 删目录是递归的、跟 `rm -rf` 等价，所以也拦，但只在 `manual` 档拦（`normal` 档太吵）。
 - **记忆分两级** —— 项目级在工作空间根的 `AGENTS.md`，用户级在 `~/.scode/AGENTS.md`。**改完要开新会话才生效**。写记忆要人工确认（`normal` / `manual` 档）——记忆写错了会一直影响后面每个会话。
 - **记忆只增不减，`/compact-memory` 手动整理** —— 记忆文件是 agent 自己追加的日志，越攒越长，早期的约定会被淹没。输入框敲 `/compact-memory` 让 agent 把用户级记忆里较早的条目合并成摘要（最近的保留原文），**写之前给你看折叠结果并要确认**，原文件先备份到 `~/.scode/.memory-backups/`。**只折用户级**，项目级 `AGENTS.md` 一律不动（那里面可能混着别人写的项目说明）；内容不多就直接返回，不调模型、不挂起、不写盘。
+- **停止生成 ≠ 所有进程都停了** —— 点停止会断掉前端流并通知后端中止这次运行，但**已经在跑的 shell 进程不会被杀掉**（`execute` 跑在独立进程组里，会一直跑到自己结束或超时）。`pnpm dev` 这类长驻服务被取消后会继续占着端口。
 - **skill 分两个作用域** —— 全局 `~/.scode/.agents/skills/`，项目级 `<工作空间>/.agents/skills/`。输入框敲 `/` 混着命令和 skill，**选 skill 是勾选**（不发消息），勾中的全文钉进对话上下文。
 - **agent 的中间产物收在工作空间的 `.scode/` 里** —— 被压缩掉的对话历史、超大的工具结果、二进制块都在这下面，已 gitignore，agent 需要时能 `read_file` 读回来。
 - **API key 走 `conf/config.toml`**，已 gitignore，别硬编码进代码。
@@ -166,6 +167,7 @@ result = agent.invoke({"messages": "Research LangGraph and write a summary"})
 
 更多硬约束见 [`AGENTS.md`](AGENTS.md)（32 条，每条一句结论 + 一句原因）。
 思考预算 / 输出上限 / 续跑 / 剥思考的机制和实测数据 → [`docs/backend/backend.md`](docs/backend/backend.md) §3.18。
+取消（停止生成）在不同场景下停了什么、留下什么 → [`docs/cancel.md`](docs/cancel.md)。
 
 ---
 
@@ -188,6 +190,7 @@ result = agent.invoke({"messages": "Research LangGraph and write a summary"})
 | [`docs/learning-path.md`](docs/learning-path.md) | Deep Agents 给了什么、三层关系、按 skill 的学习路线 |
 | [`docs/overall-design.md`](docs/overall-design.md) | 目标架构、前后端接口契约、安全设计 |
 | [`docs/frontend-design.md`](docs/frontend-design.md) | 前端界面与交互设计 |
+| [`docs/cancel.md`](docs/cancel.md) | 取消（cancel）：不同场景下到底发生了什么、留下什么残留 |
 | [`docs/plan-then-exec.md`](docs/plan-then-exec.md) | plan-then-exec 能力：任务清单、持久化与崩溃恢复、压缩对清单可见性的影响 |
 | [`stupid_code/README.md`](stupid_code/README.md) · [`API.md`](stupid_code/API.md) | 后端启动说明 · 当前可用端点清单 |
 | [`web/README.md`](web/README.md) | 前端说明与接口契约 |

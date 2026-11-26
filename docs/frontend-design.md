@@ -728,6 +728,9 @@ Deep Agents 的内置工具名固定，但自定义工具（终端、git 等）�
 > `cancel()` 里必须**主动补一次 `onEnd()`**：`abort` 之后读取循环和 `catch` 都会被
 > `settled` 短路，不补这次调用 UI 会一直卡在"生成中"。这个 bug 踩过一次。
 
+> **取消在各种场景下到底停了什么、留下什么**（尤其是「shell 进程不会被杀掉」）→
+> [`docs/cancel.md`](cancel.md)。
+
 ### 7.6 待办（TodoList）
 
 > **清单从哪来**：后端 `graph/todo.py` 的 `TodoFileMirrorMiddleware` 注册了 `write_todos`
