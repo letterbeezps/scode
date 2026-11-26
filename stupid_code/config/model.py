@@ -12,6 +12,23 @@ build_model_by_spec() 按显式规格建模型，conf/subagents.toml 的 subagen
 缺省 = 不开）。开启后请求会带上 anthropic 协议的 thinking 参数，模型返回
 thinking 内容块，前端渲染成「思考过程」。只有 anthropic 协议支持。
 
+那一段的值有两种写法：
+
+    [models.thinking]
+    # 简写：只给思考预算
+    "minimax:MiniMax-M3" = 1024
+    # 完整写法：思考预算 + 本次请求的输出上限
+    "minimax:MiniMax-M3" = { budget = 1024, max_tokens = 16384 }
+
+**为什么输出上限要单独配**：anthropic 协议下 `max_tokens` 是「思考 + 正文」
+共用的一份额度，思考花掉多少正文就少多少。合成一档时模型很容易思考到把
+额度用光，响应被截断、正文一个字都没有，**这一轮就这么断掉**
+（兜底见 `graph/truncated_turn.py`）。
+
+**别指望思考预算能限制思考量**：实测 MiniMax 的 Anthropic 兼容端点
+**不执行 `budget_tokens`**——配 1024，模型照样思考上万 token，
+`max_tokens` 才是它真正的天花板。
+
 **供应商私有的请求体字段**写在 [models.providers.*.extra_body]，原样透传进
 请求 body（走模型客户端的 extra_body 选项）。用来开供应商特有开关，
 比如 MiniMax 的 interleaved_thinking。
@@ -26,6 +43,7 @@ import json
 import os
 import tomllib
 import tomli_w
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -135,13 +153,46 @@ def _parse_model_id(model_id: str) -> tuple[str, str]:
     return provider, model_name
 
 
-def _thinking_budget(config: dict[str, Any], spec: str) -> int:
-    """取某个模型的思考预算（token）。缺省 / 0 / 写错类型都是 0，即不开启。
+@dataclass(frozen=True)
+class ThinkingConfig:
+    """一个模型的思考配置。
 
-    配置写在 [models.thinking] 段，键是 "供应商名:模型名"：
+    - `budget`：思考预算（token），进 `thinking.budget_tokens`。
+    - `max_tokens`：本次请求的**输出上限**（token）。
+
+    **为什么必须分成两个**：Anthropic 协议下 `max_tokens` 是「思考 + 正文」
+    共用的一份额度——思考花掉多少，正文就少多少。合成一档时模型很容易
+    思考到把额度用光，响应被截断（`stop_reason=max_tokens`），正文一个字
+    都没有；模型这一轮没有工具调用，agent 循环就没有下一步，**整轮对话
+    就此结束**。
+
+    **别指望 `budget` 能限制思考量**：实测 MiniMax 的 Anthropic 兼容端点
+    **不执行 `budget_tokens`**——配 1024，模型照样思考上万 token，
+    `max_tokens` 才是它真正的天花板（见 `graph/truncated_turn.py`）。
+    """
+
+    budget: int
+    max_tokens: int
+
+
+DEFAULT_OUTPUT_TOKENS = 8192
+"""没单独配 `max_tokens` 时，给正文留的输出额度（token）。
+
+思考预算之外至少还要留这么多给正文和工具参数。Anthropic 官方文档也建议
+开了 extended thinking 后把 `max_tokens` 开得比 `budget_tokens` 大一截。
+"""
+
+
+def _thinking_config(config: dict[str, Any], spec: str) -> ThinkingConfig | None:
+    """取某个模型的思考配置。缺省 / 写错类型都是 None，即不开启。
+
+    配置写在 [models.thinking] 段，键是 "供应商名:模型名"。值有两种写法：
 
         [models.thinking]
+        # 简写：只给思考预算，输出额度按默认规则算
         "minimax:MiniMax-M3" = 1024
+        # 完整写法：思考预算 + 输出上限都指定
+        "minimax:MiniMax-M3" = { budget = 1024, max_tokens = 16384 }
 
     为什么不放在 [models.providers.*] 里按模型列：providers 段的 models 是一个
     字符串列表，插一张「模型 → 参数」的表进去就得改掉列表结构，
@@ -150,15 +201,42 @@ def _thinking_budget(config: dict[str, Any], spec: str) -> int:
     """
     models = config.get("models")
     if not isinstance(models, dict):
-        return 0
+        return None
     budgets = models.get("thinking")
     if not isinstance(budgets, dict):
-        return 0
+        return None
     value = budgets.get(spec)
+
+    # 简写：一个整数 = 思考预算
     # bool 是 int 的子类，得单独排掉：True 会被当成 1 token
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-        return 0
-    return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return _with_default_output(value, None)
+    if not isinstance(value, dict):
+        return None
+
+    budget = value.get("budget")
+    # bool 是 int 的子类，得单独排掉：True 会被当成 1 token
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
+        return None
+    max_tokens = value.get("max_tokens")
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
+        max_tokens = None
+    return _with_default_output(budget, max_tokens)
+
+
+def _with_default_output(budget: int, max_tokens: int | None) -> ThinkingConfig:
+    """没配 `max_tokens` 时按默认规则补一个。
+
+    规则：`max(budget + 正文额度, DEFAULT_MAX_TOKENS)`。
+    思考预算之外的额度留给正文和工具参数——两者共用一份 max_tokens，
+    只按预算的两倍算会把正文挤没（那正是「模型思考完就没下文」的成因）。
+    """
+    if max_tokens is None:
+        max_tokens = max(budget + DEFAULT_OUTPUT_TOKENS, DEFAULT_MAX_TOKENS)
+    # Anthropic 要求 budget_tokens < max_tokens
+    if max_tokens <= budget:
+        max_tokens = budget + DEFAULT_OUTPUT_TOKENS
+    return ThinkingConfig(budget=budget, max_tokens=max_tokens)
 
 
 def _apply_thinking(
@@ -166,29 +244,29 @@ def _apply_thinking(
     *,
     protocol: str,
     spec: str,
-    budget: int,
+    thinking: ThinkingConfig | None,
 ) -> None:
-    """按协议把思考预算写进模型构造参数。
+    """按协议把思考预算和输出额度写进模型构造参数。
 
     只有 anthropic 协议能按 token 数精确控制思考量（thinking.budget_tokens）。
     openai 协议没有等价的参数：官方是 reasoning_effort（枚举档位），
     第三方端点（DeepSeek 等）又是各自的私有字段，这里不猜——
     配了就报错，让用户知道这个预算对这个模型不生效。
     """
-    if budget <= 0:
+    if thinking is None or thinking.budget <= 0:
         return
 
     if protocol != "anthropic":
         raise ConfigError(
-            f"模型 {spec!r} 配了思考预算（{budget} token），"
+            f"模型 {spec!r} 配了思考预算（{thinking.budget} token），"
             f"但 {protocol!r} 协议不支持按 token 数控制思考量"
             "（只有 anthropic 协议支持 thinking.budget_tokens）。"
             "去掉该配置，或把这个模型换成 anthropic 协议的供应商。"
         )
 
-    kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
-    # Anthropic 要求 budget_tokens < max_tokens，给小了输出额度会被思考挤掉
-    kwargs["max_tokens"] = max(DEFAULT_MAX_TOKENS, budget * 2)
+    kwargs["thinking"] = {"type": "enabled", "budget_tokens": thinking.budget}
+    # 输出额度：思考和正文共用这一份，所以要留够正文的位置（见 ThinkingConfig）
+    kwargs["max_tokens"] = thinking.max_tokens
 
 
 def _extra_body(provider: dict[str, Any]) -> dict[str, Any]:
@@ -259,10 +337,10 @@ def build_model_by_spec(config: dict[str, Any], spec: str) -> BaseChatModel:
         kwargs["base_url"] = base_url
     kwargs["api_key"] = _require_api_key(provider_name, provider)
 
-    # 思考预算：按模型配，缺省 0 = 不开。开启后模型会返回 thinking 内容块，
+    # 思考配置：按模型配，缺省 = 不开。开启后模型会返回 thinking 内容块，
     # 前端据此渲染「思考过程」。
-    budget = _thinking_budget(config, spec)
-    _apply_thinking(kwargs, protocol=protocol, spec=spec, budget=budget)
+    thinking = _thinking_config(config, spec)
+    _apply_thinking(kwargs, protocol=protocol, spec=spec, thinking=thinking)
 
     # 供应商私有的请求体扩展（extra_body）：原样透传给模型客户端。
     extra = _extra_body(provider)
@@ -276,7 +354,8 @@ def build_model_by_spec(config: dict[str, Any], spec: str) -> BaseChatModel:
         model_id,
         base_url,
         kwargs["api_key"],
-        budget,
+        thinking.budget if thinking else 0,
+        thinking.max_tokens if thinking else 0,
         json.dumps(extra, sort_keys=True, ensure_ascii=False),
     )
     cached = _MODEL_CACHE.get(cache_key)

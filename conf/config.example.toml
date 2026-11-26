@@ -11,12 +11,23 @@ default = "minimax:MiniMax-M3"
 # 现建模型实例——所以新增模型、改 base_url、改 api_key 都不用重启后端。
 recent = "minimax:MiniMax-M3"
 
-# 思考预算（单位 token）：按 "供应商名:模型名" 配，缺省或 0 = 不开思考。
+# 思考配置：按 "供应商名:模型名" 配，缺省 = 不开思考。
 #
 # 开启后，请求会带上 anthropic 协议的 thinking 参数，模型在回答前先想一遍，
 # 返回的 thinking 内容块由前端渲染成「思考过程」。
 # 只有 anthropic 协议支持（thinking.budget_tokens）；openai 协议配了会直接报错。
-# 代价：每轮多消耗这部分 token，首字延迟也变长。
+#
+# 值有两种写法：
+#   "供应商名:模型名" = 1024                          # 只给思考预算
+#   "供应商名:模型名" = { budget = 1024, max_tokens = 16384 }   # 预算 + 输出上限
+#
+# **max_tokens 是「思考 + 正文」共用的输出上限**：思考花掉多少，正文就少多少。
+# 只给预算时，输出上限按「预算 + 8192」算（至少 4096）。
+#
+# **别指望 budget_tokens 能限制思考量**：实测 MiniMax 的 Anthropic 兼容端点
+# 不执行它——配 1024，模型照样思考上万 token，max_tokens 才是真正的天花板。
+# 思考把额度用光时，响应会被截断（正文一个字没有），后端会续跑一次
+# （见 graph/truncated_turn.py）。
 [models.thinking]
 "minimax:MiniMax-M3" = 1024
 

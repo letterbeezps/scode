@@ -55,6 +55,7 @@ from deepagents.middleware.summarization import (
 )
 
 from stupid_code.graph.model_switch import resolve_selected_model
+from stupid_code.graph.thinking_history import strip_thinking
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,17 @@ todo list to [...]")`）只在**第一次**压缩前存在于消息里；第一�
 
 TODO_SECTION_TITLE = "## 当前任务清单"
 """摘要里清单小节的标题。"""
+
+SUMMARY_MAX_TOKENS = 8192
+"""写摘要时给模型的输出上限。
+
+摘要本身不长（结构化几节），但**摘要模型是开着思考的**——而 MiniMax 的
+Anthropic 兼容端点不执行 `budget_tokens`，思考会一直写到把 `max_tokens`
+用光（实测思考 9,785 token 才轮得到正文）。额度不够时摘要会被截断，
+历史就被替换成一段残缺的摘要，后面的对话等于失忆。
+
+所以摘要这一步单独给一份额度，并且**关掉思考**（见 `_resolve`）。
+"""
 
 _TODO_STATUS_LABELS = {
     "pending": "待办",
@@ -196,8 +208,35 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
         return self._summary_prompt.format(messages=formatted).rstrip()
 
     def _resolve(self) -> BaseChatModel:
-        """这一轮该用哪个模型写摘要——用户选中的那个。"""
-        return resolve_selected_model(self._model)
+        """这一轮该用哪个模型写摘要——用户选中的那个。
+
+        **关掉思考**：摘要是「把历史里要紧的东西抄下来」的活，不需要推理；
+        而开着思考的话，MiniMax 那类不执行 `budget_tokens` 的端点会把输出
+        额度全花在思考上，摘要本身被截断——历史被替换成残缺的摘要，
+        对话等于失忆（实测：思考 9,785 token，额度 4,096 时正文一个字没有）。
+
+        关思考的做法是复制一份模型、`thinking` 置空：请求体里就不带
+        `thinking` 字段，供应商那边自然不会思考。**不动原模型**——
+        它是主 agent 用的，思考开着是对的。
+        """
+        model = resolve_selected_model(self._model)
+        if getattr(model, "thinking", None) is None:
+            return model
+        try:
+            return model.model_copy(update={"thinking": None})
+        except Exception:  # noqa: BLE001 — 复制不了就照常用，只是多花点额度
+            logger.warning("关不掉摘要模型的思考，摘要可能被截断")
+            return model
+
+    def _invoke_kwargs(self, model: BaseChatModel) -> dict[str, Any]:
+        """调用摘要模型时带的参数。
+
+        只给「认得 max_tokens 这个参数」的模型传（anthropic / openai 协议
+        都有这个字段）——传错参数会让模型客户端直接报 TypeError。
+        """
+        if hasattr(model, "max_tokens"):
+            return {"max_tokens": SUMMARY_MAX_TOKENS}
+        return {}
 
     def _finalize(self, summary: str) -> str:
         """把当前任务清单拼到摘要末尾。
@@ -216,13 +255,16 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
     ) -> str:
         """同步写摘要。"""
         model = self._resolve()
+        call_kwargs = self._invoke_kwargs(model)
         try:
-            return self._finalize(model.invoke(self._render_prompt(input)).text.strip())
+            return self._finalize(model.invoke(self._render_prompt(input), **call_kwargs).text.strip())
         except ContextOverflowError:
             # 切到的模型上下文窗口比建图时那个小 → 摘要提示词超预算。
             # 只留较近的一半再试一次（完整历史已经落到 conversation_history 文件里）
             half = input[len(input) // 2 :]
-            return self._finalize(model.invoke(self._render_prompt(half)).text.strip())
+            return self._finalize(
+                model.invoke(self._render_prompt(half), **call_kwargs).text.strip()
+            )
 
     async def ainvoke(
         self,
@@ -232,12 +274,13 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
     ) -> str:
         """异步写摘要。"""
         model = self._resolve()
+        call_kwargs = self._invoke_kwargs(model)
         try:
-            response = await model.ainvoke(self._render_prompt(input))
+            response = await model.ainvoke(self._render_prompt(input), **call_kwargs)
             return self._finalize(response.text.strip())
         except ContextOverflowError:
             half = input[len(input) // 2 :]
-            response = await model.ainvoke(self._render_prompt(half))
+            response = await model.ainvoke(self._render_prompt(half), **call_kwargs)
             return self._finalize(response.text.strip())
 
 
@@ -300,10 +343,16 @@ class CompactionMiddleware(SummarizationMiddleware):
 
         用户显式下过 `/compaction` → 强制压缩，不等阈值；
         否则按框架的阈值判断（对话超预算时自动压缩）。
+
+        **阈值按「真正发给模型的规模」算**：历史里的思考块在发请求前会被剥掉
+        （见 `graph/thinking_history.py`），拿含思考的数去判会提前一半触发——
+        实测一条会话里思考占 63.8% 的字符，阈值等于凭空少了一半。
         """
         if is_compaction_request(messages):
             return True
-        return super()._should_summarize(messages, total_tokens)
+        stripped = strip_thinking(messages)
+        effective = self.token_counter(stripped) if stripped is not messages else total_tokens
+        return super()._should_summarize(messages, effective)
 
 
 class _TodoAwareCompactionToolMiddleware(SummarizationToolMiddleware):

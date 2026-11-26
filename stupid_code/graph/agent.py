@@ -23,7 +23,9 @@ from stupid_code.graph.run_context import RunContext
 from stupid_code.graph.skills import build_skills_middleware
 from stupid_code.graph.subagent_policy import apply_subagent_policies
 from stupid_code.graph.subagent_trace import SubagentSessionBinder, SubagentSessionState
+from stupid_code.graph.thinking_history import ThinkingHistoryMiddleware
 from stupid_code.graph.todo import build_todo_middleware
+from stupid_code.graph.truncated_turn import TruncatedTurnMiddleware
 from stupid_code.graph.workspace import WorkspaceMiddleware
 
 # 真实 backend：文件操作落工作空间的真实磁盘，execute 直接在本机跑 shell。
@@ -144,6 +146,15 @@ graph = create_deep_agent(
     # 它靠扫消息历史判定连续失败，不写图状态，所以放在哪都不影响别的中间件。
     middleware=[
         ChatModelSwitchMiddleware(),
+        # 发模型前剥掉历史里的思考块（最后一条 assistant 消息的保留）。
+        #
+        # **位置必须在压缩中间件外面**：压缩按「真正发给模型的规模」判阈值，
+        # 剥完再算才算得准——不然拿含思考的虚高数字判，等于阈值凭空少一半
+        # （实测一条会话里思考占 63.8% 的字符）。
+        #
+        # 图状态里的原始消息不动：思考块照样留在 checkpoint 里，前端刷新页面
+        # 照样能还原「思考过程」给人看。这只是不让模型读自己的旧内心戏。
+        ThinkingHistoryMiddleware(),
         WorkspaceMiddleware(),
         # 权限档位记进 state：HITL 的 when 谓词在恢复时会再跑一次，必须给出
         # 同样的答案，只读客户端回传的值会被档位变化带偏（详见 permissions.py）
@@ -199,6 +210,11 @@ graph = create_deep_agent(
         *build_goal_flow_middlewares(default_model),
         build_memory_middleware(),
         RepeatedCallMiddleware(),
+        # 回合被输出上限截断时的兜底：续跑一次，别让整轮对话就此断掉。
+        #
+        # **位置在最里层**：续跑只需要重新发一次模型请求，外层那些改提示词、
+        # 改状态的中间件不该跟着重跑一遍。
+        TruncatedTurnMiddleware(),
         # 验收闭环：见上面的 rubric 说明。挂在最后（after_agent 钩子，
         # 位置不敏感，只是让「按请求路径插刀」的几个排在一起）
         rubric,
