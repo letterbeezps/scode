@@ -12,10 +12,12 @@
  */
 import { ArrowDown, Loader2 } from 'lucide-react'
 import type { Message } from '../../api/types'
+import type { CompactionInfo } from '../../api/events'
 import { cn } from '../../lib/cn'
 import { useAutoScroll } from '../../hooks/useAutoScroll'
 import { UserMessage } from './UserMessage'
 import { AssistantMessage } from './AssistantMessage'
+import { CompactionNotice } from './CompactionNotice'
 
 interface Props {
   messages: Message[]
@@ -23,9 +25,20 @@ interface Props {
   isGenerating: boolean
   /** 断线/刷新后正在等后端把 run 跑完 */
   recovering?: boolean
+  /** 正在压缩对话历史（摘要是在后端生成的，不进流，这一轮收不到 token） */
+  compacting?: boolean
+  /** 最近一次压缩的信息 */
+  compaction?: CompactionInfo | null
 }
 
-export function MessageList({ messages, pendingMessage, isGenerating, recovering }: Props) {
+export function MessageList({
+  messages,
+  pendingMessage,
+  isGenerating,
+  recovering,
+  compacting,
+  compaction,
+}: Props) {
   const { containerRef, contentRef, pinned, scrollToBottom, handleScroll } = useAutoScroll<HTMLDivElement>()
 
   return (
@@ -44,12 +57,19 @@ export function MessageList({ messages, pendingMessage, isGenerating, recovering
             ),
           )}
 
+          {/* 压缩提示：放在流式消息前面——压缩发生在这一轮，提示也该挨着它 */}
+          <CompactionNotice compaction={compaction ?? null} />
+
           {pendingMessage && <AssistantMessage message={pendingMessage} streaming />}
 
           {isGenerating && !pendingMessage && (
             <div className="flex items-center gap-2 px-4 py-3 text-sm text-fg-muted">
               <Loader2 className="size-4 animate-spin-slow" />
-              {recovering ? '连接中断，正在等待后端完成…' : '正在思考…'}
+              {compacting
+                ? '正在压缩对话历史…'
+                : recovering
+                  ? '连接中断，正在等待后端完成…'
+                  : '正在思考…'}
             </div>
           )}
 

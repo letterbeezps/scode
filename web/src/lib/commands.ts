@@ -36,9 +36,18 @@ export interface SlashCommand {
   takesArgument?: boolean
 }
 
+export const COMPACTION_COMMAND = '/compaction'
+/**
+ * 压缩命令的字面量。
+ *
+ * **前后端各有一份，必须一致**：后端 `stupid_code/graph/compaction.py` 的
+ * `COMPACTION_COMMAND` 认这条消息是不是压缩请求。前端在「这一轮正在压缩」
+ * 的判断里也要用它（发出这条消息时先把提示摆出来）。
+ */
+
 export const SLASH_COMMANDS: SlashCommand[] = [
   {
-    command: '/compaction',
+    command: COMPACTION_COMMAND,
     title: '压缩对话历史',
     description: '把之前的对话总结成一段摘要，释放上下文窗口（旧消息会存成文件，需要时还能读回来）',
     kind: 'command',

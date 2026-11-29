@@ -19,6 +19,8 @@ export function ChatPage() {
   const pendingMessage = useConversationStore((s) => s.pendingMessage)
   const isGenerating = useConversationStore((s) => s.isGenerating)
   const recovering = useConversationStore((s) => s.recovering)
+  const compacting = useConversationStore((s) => s.compacting)
+  const compactions = useConversationStore((s) => s.compactions)
   const loading = useConversationStore((s) => s.loading)
   const error = useConversationStore((s) => s.error)
   const loadThreads = useConversationStore((s) => s.loadThreads)
@@ -121,6 +123,8 @@ export function ChatPage() {
             pendingMessage={pendingMessage}
             isGenerating={isGenerating}
             recovering={recovering}
+            compacting={compacting}
+            compaction={threadId ? (compactions[threadId] ?? null) : null}
           />
         )}
 

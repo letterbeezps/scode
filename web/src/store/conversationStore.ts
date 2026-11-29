@@ -18,9 +18,11 @@ import {
   type RunHandlers,
 } from '../api/run'
 import { isPermissionLevel } from '../lib/permissions'
+import { COMPACTION_COMMAND } from '../lib/commands'
 import { useTodoStore } from './todoStore'
 import { useTaskStore, type TaskSettings } from './taskStore'
 import { useSettingsStore } from './settingsStore'
+import type { CompactionInfo } from '../api/events'
 import type {
   ApprovalDecision,
   ApprovalRequest,
@@ -159,6 +161,24 @@ export interface ConversationState {
    * 主会话里 task 工具卡片展开后显示的就是它。
    */
   subagentSessions: Record<string, Record<string, SubagentSession>>
+  /**
+   * thread_id -> 最近一次压缩的信息。
+   *
+   * 压缩**没有可渲染的产物**：摘要只活在模型上下文里，图状态的 `messages`
+   * 里没有它，前端的消息列表也从没有过摘要气泡。所以这里只记一条「压缩过
+   * 多少条、原文存在哪」的通知。
+   *
+   * 按会话存（跟 subagentSessions 一样）：不同会话的压缩情况互不相干。
+   */
+  compactions: Record<string, CompactionInfo>
+  /**
+   * 正在压缩对话历史。
+   *
+   * 摘要是在后端生成的，**不进流**——前端这一轮收不到任何 token，
+   * 光看「正在思考…」会让人以为卡住了。发出压缩命令时先置 true，
+   * 收到压缩事件或运行结束时清掉。
+   */
+  compacting: boolean
   /** thread_id -> 标题（后端不返回 title，前端从首条用户消息推导） */
   titles: Record<string, string>
   /** 正在流式生成的 assistant 消息 */
@@ -349,6 +369,7 @@ function commitPendingMessage(): void {
         pendingThreadId: null,
         isGenerating: false,
         recovering: false,
+        compacting: false,
         cancelRequested: false,
       }
     }
@@ -361,6 +382,7 @@ function commitPendingMessage(): void {
       pendingThreadId: null,
       isGenerating: false,
       recovering: false,
+      compacting: false,
       cancelRequested: false,
     }
   })
@@ -519,6 +541,29 @@ function restoreTodos(threadId: string, todos: Todo[]): void {
   useTodoStore.getState().updateTodos(threadId, todos)
 }
 
+/**
+ * 记一次压缩。
+ *
+ * 压缩信息跟着图状态落盘（后端写 `_summarization_event`），所以刷新页面后
+ * 还能从 /state 还原——这就是「已压缩 N 条」在刷新后仍然在的原因。
+ */
+function putCompaction(threadId: string, info: CompactionInfo): void {
+  useConversationStore.setState((prev) => ({
+    compactions: { ...prev.compactions, [threadId]: info },
+  }))
+}
+
+/**
+ * 把 /state 里的压缩信息写回 store。
+ *
+ * 没有压缩过就**不动**已有的：/state 快照可能比本地旧（比如运行刚起来、
+ * 状态还没提交），这时抹掉已有的提示是倒退。
+ */
+function restoreCompaction(threadId: string, info: CompactionInfo | null): void {
+  if (!info) return
+  putCompaction(threadId, info)
+}
+
 /** 以 /state 为准重新加载线程，用于恢复结束后对齐历史 */
 async function refreshThread(threadId: string): Promise<void> {
   try {
@@ -560,6 +605,7 @@ async function refreshThread(threadId: string): Promise<void> {
     const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages)
     restoreSubagentSessions(threadId, snapshot.subagentSessions)
     restoreTodos(threadId, snapshot.todos)
+    restoreCompaction(threadId, snapshot.compaction)
     const state = useConversationStore.getState()
     // 刷新期间用户已经发了新消息：别把新运行的 pending 状态冲掉
     if (state.isGenerating || state.pendingThreadId) return
@@ -632,6 +678,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
         })
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
         restoreTodos(threadId, snapshot.todos)
+        restoreCompaction(threadId, snapshot.compaction)
         presentInterrupt(threadId, snapshot.interrupts, messages)
         recoveryRunId = null
         return
@@ -643,6 +690,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
         })
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
         restoreTodos(threadId, snapshot.todos)
+        restoreCompaction(threadId, snapshot.compaction)
         presentAskUser(threadId, snapshot.askUser, messages)
         recoveryRunId = null
         return
@@ -654,6 +702,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
         })
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
         restoreTodos(threadId, snapshot.todos)
+        restoreCompaction(threadId, snapshot.compaction)
         presentGoalReview(threadId, snapshot.goalReview, messages)
         recoveryRunId = null
         return
@@ -663,6 +712,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
         const messages = threadApi.restoreMessages(threadId, snapshot.rawMessages)
         restoreSubagentSessions(threadId, snapshot.subagentSessions)
         restoreTodos(threadId, snapshot.todos)
+        restoreCompaction(threadId, snapshot.compaction)
         useConversationStore.setState((prev) => {
           const thread = prev.threads?.find((item) => item.thread_id === threadId)
           return {
@@ -731,6 +781,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
       return {
         isGenerating: false,
         recovering: false,
+        compacting: false,
         pendingMessage: null,
         pendingThreadId: null,
         error: timeoutMessage,
@@ -746,6 +797,7 @@ async function startRecoveryPolling(threadId: string, runId?: string): Promise<v
       pendingThreadId: null,
       isGenerating: false,
       recovering: false,
+      compacting: false,
       error: timeoutMessage,
     }
   })
@@ -773,6 +825,7 @@ async function cancelRecovery(threadId: string | null): Promise<void> {
         pendingThreadId: null,
         isGenerating: false,
         recovering: false,
+        compacting: false,
         pendingApproval: null,
         pendingAskUser: null,
         cancelRequested: false,
@@ -782,6 +835,7 @@ async function cancelRecovery(threadId: string | null): Promise<void> {
     useConversationStore.setState({
       isGenerating: false,
       recovering: false,
+      compacting: false,
       pendingMessage: null,
       pendingThreadId: null,
       pendingApproval: null,
@@ -876,9 +930,16 @@ function createRunHandlers(threadId: string, options: RunHandlerOptions = {}): R
       putSubagentSession(threadId, session)
     },
 
+    onCompaction(info) {
+      // 压缩完成：记下「压了多少条、原文在哪」，并把「正在压缩…」撤掉。
+      // 摘要正文不进消息列表——它只活在模型上下文里。
+      putCompaction(threadId, info)
+      useConversationStore.setState({ compacting: false })
+    },
+
     onError(message) {
       patchPending((msg) => ({ ...msg, error: message }))
-      useConversationStore.setState({ error: message, recovering: false })
+      useConversationStore.setState({ error: message, recovering: false, compacting: false })
     },
 
     onInterrupt(requests) {
@@ -983,7 +1044,7 @@ function createRunHandlers(threadId: string, options: RunHandlerOptions = {}): R
       // 图挂起等人确认 / 等人回答 / 等人审阅：消息先不落位，等用户处理完
       // 再继续往这条消息上追加
       if (state.pendingApproval || state.pendingAskUser || state.pendingGoalReview) {
-        useConversationStore.setState({ isGenerating: false, recovering: false })
+        useConversationStore.setState({ isGenerating: false, recovering: false, compacting: false })
         return
       }
 
@@ -1025,6 +1086,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   activeThreadId: null,
   messages: {},
   subagentSessions: {},
+  compactions: {},
+  compacting: false,
   titles: {},
   pendingMessage: null,
   pendingThreadId: null,
@@ -1100,6 +1163,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       pendingGoalReview: null,
       isGenerating: false,
       recovering: false,
+      compacting: false,
       cancelRequested: false,
     })
 
@@ -1127,6 +1191,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       })
       restoreSubagentSessions(id, snapshot.subagentSessions)
       restoreTodos(id, snapshot.todos)
+      restoreCompaction(id, snapshot.compaction)
 
       set((state) => {
         const thread = state.threads?.find((t) => t.thread_id === id)
@@ -1206,8 +1271,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         delete messages[id]
         const titles = { ...state.titles }
         delete titles[id]
+        const compactions = { ...state.compactions }
+        delete compactions[id]
         const threads = state.threads?.filter((t) => t.thread_id !== id) ?? null
-        return { threads, messages, titles }
+        return { threads, messages, titles, compactions }
       })
 
       // 删掉的正是当前会话时**不改 activeThreadId**，也不在这里 selectThread。
@@ -1282,6 +1349,9 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       pendingThreadId: threadId,
       isGenerating: true,
       recovering: false,
+      // 压缩是在后端生成的，**不进流**：这一轮收不到任何 token。
+      // 先把「正在压缩对话历史…」摆出来，别让它看着像卡住了。
+      compacting: text === COMPACTION_COMMAND,
       cancelRequested: false,
       error: null,
     }))
@@ -1343,6 +1413,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       pendingAskUser: null,
       pendingGoalReview: null,
       recovering: false,
+      compacting: false,
     })
 
     // 有活的流（首次运行或 join 回来的流）就交给它收尾；

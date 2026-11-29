@@ -18,6 +18,7 @@ import { request, isMockMode } from './client'
 import {
   extractTodos,
   parseAskUserInterrupts,
+  parseCompactionEvent,
   parseGoalReviewInterrupts,
   parseInterrupts,
   parseSubagentSessions,
@@ -25,6 +26,7 @@ import {
   thinkingOf,
 } from './events'
 import { mockThreads } from './mock'
+import type { CompactionInfo } from './events'
 import type {
   ApprovalRequest,
   AskUserRequest,
@@ -46,6 +48,17 @@ import type {
  * 后端 `stupid_code/graph/subagent_trace.py` 写。名字两端必须一致。
  */
 const SUBAGENT_SESSIONS_KEY = 'scode_subagent_sessions'
+
+/**
+ * 图状态里存压缩通知的键。
+ *
+ * 后端 `stupid_code/graph/compaction.py` 写。名字两端必须一致。
+ *
+ * **不是框架那个 `_summarization_event`**：那个是私有状态，被排除在图的
+ * 输出 schema 之外，`updates` 流里读不到，只有 `/threads/{id}/state` 的
+ * 原始 values 里能翻到。前端要的是两边都能读的那个公开通道。
+ */
+const COMPACTION_STATE_KEY = 'scode_compaction'
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
@@ -180,6 +193,15 @@ export interface ThreadSnapshot {
    * 所以**运行崩了清单也还在**——刷新页面能从这里还原，看到当时停在哪一条。
    */
   todos: Todo[]
+  /**
+   * 最近一次压缩的信息，没有压缩过就是 null。
+   *
+   * 来自图状态里的 `_summarization_event`。压缩事件是**跟着图状态落盘**的，
+   * 所以刷新页面后仍然知道「这个会话的历史被压缩过多少条、原文存在哪」。
+   *
+   * 摘要正文不在这里——它只活在模型上下文里，图状态的 `messages` 里没有它。
+   */
+  compaction: CompactionInfo | null
 }
 
 export async function loadThreadSnapshot(threadId: string): Promise<ThreadSnapshot> {
@@ -195,7 +217,8 @@ export async function loadThreadSnapshot(threadId: string): Promise<ThreadSnapsh
   const goalReview = parseGoalReviewInterrupts({ __interrupt__: rawInterrupts })
   const subagentSessions = parseSubagentSessions(values[SUBAGENT_SESSIONS_KEY])
   const todos = extractTodos(values.todos) ?? []
-  return { rawMessages, next, interrupts, askUser, goalReview, subagentSessions, todos }
+  const compaction = parseCompactionEvent(values[COMPACTION_STATE_KEY])
+  return { rawMessages, next, interrupts, askUser, goalReview, subagentSessions, todos, compaction }
 }
 
 /**

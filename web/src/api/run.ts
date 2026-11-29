@@ -11,6 +11,7 @@ import { mockRuns } from './mock'
 import { MODEL_KEY } from '../lib/model'
 import { PERMISSIONS_KEY, WORKSPACE_KEY } from '../lib/permissions'
 import { SKILLS_KEY } from '../lib/skills'
+import type { CompactionInfo } from './events'
 import type {
   ApprovalDecision,
   ApprovalRequest,
@@ -52,6 +53,13 @@ export interface RunHandlers {
   onAskUser?: (request: AskUserRequest) => void
   /** 图挂起等人审阅验收标准（后端 /goal 流程） */
   onGoalReview?: (request: GoalReviewRequest) => void
+  /**
+   * 对话历史被压缩了（后端 compaction 中间件）。
+   *
+   * 压缩本身没有可渲染的产物——摘要只活在模型上下文里，不进消息列表。
+   * 前端用它把「正在压缩…」换成「已压缩 N 条」，并告诉用户原文存哪了。
+   */
+  onCompaction?: (info: CompactionInfo) => void
   /**
    * SSE 网络层断开（不是后端发来的 error 事件）。
    *
@@ -376,6 +384,9 @@ function consumeRunStream(
               break
             case 'goal_review':
               handlers.onGoalReview?.(event.request)
+              break
+            case 'compaction':
+              handlers.onCompaction?.(event.info)
               break
             case 'error':
               handlers.onError(event.message)

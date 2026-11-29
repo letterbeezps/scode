@@ -53,8 +53,49 @@ export type NormalizedEvent =
   | { type: 'goal_review'; request: GoalReviewRequest }
   /** 子 agent 的会话过程（一次委派 = 一份） */
   | { type: 'subagent_session'; session: SubagentSession }
+  /** 对话历史被压缩了 */
+  | { type: 'compaction'; info: CompactionInfo }
   | { type: 'error'; message: string }
   | { type: 'end' }
+
+/** 压缩事件带的信息 */
+export interface CompactionInfo {
+  /** 被压缩掉的消息条数（cutoff_index = 压缩点之前那条消息的下标） */
+  cutoffIndex: number
+  /** 压缩后的原文落在哪（虚拟路径 /…）；落盘失败时是 null */
+  filePath: string | null
+}
+
+/** 后端把压缩通知写进图状态的键（见后端 graph/compaction.py） */
+const COMPACTION_STATE_KEY = 'scode_compaction'
+
+/**
+ * 认出后端写进图状态的压缩通知。
+ *
+ * 形状是后端自己定的：
+ *
+ *   {"cutoff_index": 28, "file_path": "/.scode/…md"}
+ *
+ * `cutoff_index` 是**绝对下标**——`state["messages"]` 里 `[0, cutoff_index)`
+ * 这些消息被摘要换掉了，所以它同时也是「被压缩掉多少条」。
+ *
+ * `file_path` 是原文落盘的**虚拟路径**（相对工作空间），落盘失败时是 null。
+ *
+ * 只取这两个字段：摘要正文**不在这份通知里**，也不该显示——摘要只活在模型
+ * 上下文里，`values.messages` 里从没有它，用户看到的「总结后的消息」是模型
+ * 自己复述出来的（后端把摘要改成中文并标注「系统插入」后就没有这个问题了）。
+ *
+ * **为什么用这个键而不是框架那个 `_summarization_event`**：后者是私有状态
+ * （`OmitFromSchema`），被排除在图的输出 schema 之外，`updates` 流里根本
+ * 读不到。后端另开了一个公开通道 `scode_compaction`，两边名字必须一致。
+ */
+export function parseCompactionEvent(raw: unknown): CompactionInfo | null {
+  const rec = asRecord(raw)
+  const cutoff = rec.cutoff_index
+  if (typeof cutoff !== 'number' || !Number.isFinite(cutoff)) return null
+  const filePath = typeof rec.file_path === 'string' && rec.file_path ? rec.file_path : null
+  return { cutoffIndex: cutoff, filePath }
+}
 
 /** Deep Agents 内置的任务规划工具名（总体设计文档 3.1） */
 const TODO_TOOLS = new Set(['write_todos', 'write_todo', 'todo_write', 'todos'])
@@ -471,8 +512,23 @@ export function createEventNormalizer(): Normalizer {
     if (interrupts.length > 0) return interrupts
 
     const out: NormalizedEvent[] = []
+    // 压缩事件跟 messages 平级：压缩发生在 model 节点上，那个节点的更新里
+    // 带着 `_summarization_event`。用 cutoffIndex 去重——同一个压缩事件
+    // 有可能既平级出现又挂在节点更新下。
+    const seenCompaction = new Set<number>()
+    const pushCompaction = (raw: unknown) => {
+      const info = parseCompactionEvent(raw)
+      if (!info || seenCompaction.has(info.cutoffIndex)) return
+      seenCompaction.add(info.cutoffIndex)
+      out.push({ type: 'compaction', info })
+    }
+
+    pushCompaction(payload[COMPACTION_STATE_KEY])
+
     for (const nodeUpdate of Object.values(payload)) {
       const update = asRecord(nodeUpdate)
+
+      pushCompaction(update[COMPACTION_STATE_KEY])
 
       // 子 agent 的会话过程：跟 messages 平级，在 task 工具返回的那个节点上
       const sessions = parseSubagentSessions(update[SUBAGENT_SESSIONS_KEY])
