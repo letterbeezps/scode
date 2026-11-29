@@ -21,6 +21,14 @@
 **只喂给 grader**——主 agent 看不到标准这件事由 `GoalContextMiddleware`
 补上，见 `graph/goal.py`）。
 
+## 类型
+
+两个中间件都写成 `AgentMiddleware[GoalFlowState, RunContext, Any]`：
+
+- `state` 是图状态（`GoalFlowState`——`messages` 加上本流程自己的三个键），
+- `context` 是 run 的任务参数（`RunContext`——工作空间、档位、模型、skill），
+- 第三个参数 `response` 用 `Any`：主 agent 没有结构化输出。
+
 ## 为什么拆成两个中间件
 
 起草和审阅必须是**两个图节点**，中间隔着一次状态落盘。
@@ -61,9 +69,13 @@ while True:
 from __future__ import annotations
 
 import logging
-from typing import Any, NotRequired
+from collections.abc import Generator
+from typing import Any, Literal, NotRequired, cast
 
+from deepagents import SubAgent
 from langchain.agents.middleware.types import AgentMiddleware, AgentState
+from langchain_core.language_models import BaseChatModel
+from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from stupid_code.graph.goal import (
@@ -71,12 +83,14 @@ from stupid_code.graph.goal import (
     GOAL_REVIEWED_KEY,
     GOAL_ROUNDS_KEY,
     MAX_REDRAFT_ROUNDS,
+    GoalDraft,
     build_goal_review_payload,
     parse_goal_command,
     parse_goal_review,
 )
 from stupid_code.graph.goal_scout import build_scout_agent
 from stupid_code.graph.model_switch import resolve_runtime_model
+from stupid_code.graph.run_context import RunContext
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +101,13 @@ REDRAFT_CACHE_SIZE = 8
 任务里连续几轮打回都能命中；再多就没意义了（每一轮都是新反馈）。
 """
 
+GoalReviewStep = tuple[Literal["review", "redraft"], dict[str, Any] | tuple[str, str]]
+"""审阅循环的一步：`(种类, 载荷)`。
+
+- `("review", payload)` —— payload 是审阅卡片的载荷（发给前端的那份 dict）
+- `("redraft", (目标, 反馈))` —— 要带反馈重新起草
+"""
+
 
 class GoalFlowState(AgentState):
     """图状态：goal 流程自己的簿记。
@@ -95,12 +116,12 @@ class GoalFlowState(AgentState):
     `/threads/{id}/state` 读到 `scode_goal_draft`，看得见起草成了什么样。
     """
 
-    scode_goal_draft: NotRequired[dict[str, Any]]
+    scode_goal_draft: NotRequired[GoalDraft]
     scode_goal_reviewed: NotRequired[bool]
     scode_goal_rounds: NotRequired[int]
 
 
-class GoalDraftMiddleware(AgentMiddleware):
+class GoalDraftMiddleware(AgentMiddleware[GoalFlowState, RunContext, Any]):
     """第 ① 段：认出 `/goal` 命令，让只读侦察 agent 起草验收标准。
 
     **只在最近一条用户消息是 `/goal ...` 时介入**。普通消息这个中间件等于
@@ -115,7 +136,7 @@ class GoalDraftMiddleware(AgentMiddleware):
     name = "GoalDraftMiddleware"
     state_schema = GoalFlowState
 
-    def __init__(self, default_model: Any = None, *, enabled: bool = True) -> None:
+    def __init__(self, default_model: BaseChatModel | None = None, *, enabled: bool = True) -> None:
         """`default_model` 是建图时带的模型，起草失败时兜底。
 
         `enabled=False` 用于 fork 子 agent——见 `apply_goal_flow_policy()`。
@@ -126,7 +147,7 @@ class GoalDraftMiddleware(AgentMiddleware):
 
     # ------------------------------------------------------------ 同步路径
 
-    def before_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    def before_agent(self, state: GoalFlowState, runtime: Runtime[RunContext]) -> dict[str, Any] | None:
         """同步路径：认出 `/goal` → 起草 → 把草稿写进状态。"""
         if not self._enabled:
             return None
@@ -141,7 +162,7 @@ class GoalDraftMiddleware(AgentMiddleware):
 
     # ------------------------------------------------------------ 异步路径
 
-    async def abefore_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    async def abefore_agent(self, state: GoalFlowState, runtime: Runtime[RunContext]) -> dict[str, Any] | None:
         """异步路径：同上。"""
         if not self._enabled:
             return None
@@ -155,7 +176,7 @@ class GoalDraftMiddleware(AgentMiddleware):
 
     # ------------------------------------------------------------ 内部
 
-    def _draft(self, goal: str, runtime: Any, feedback: str) -> dict[str, Any]:
+    def _draft(self, goal: str, runtime: Runtime[RunContext], feedback: str) -> GoalDraft:
         """同步起草。"""
         scout = build_scout_agent(self._model(runtime))
         result = scout.invoke(
@@ -163,7 +184,7 @@ class GoalDraftMiddleware(AgentMiddleware):
         )
         return _normalize_draft(result)
 
-    async def _adraft(self, goal: str, runtime: Any, feedback: str) -> dict[str, Any]:
+    async def _adraft(self, goal: str, runtime: Runtime[RunContext], feedback: str) -> GoalDraft:
         """异步起草。"""
         scout = build_scout_agent(self._model(runtime))
         result = await scout.ainvoke(
@@ -171,15 +192,19 @@ class GoalDraftMiddleware(AgentMiddleware):
         )
         return _normalize_draft(result)
 
-    def _model(self, runtime: Any) -> Any:
+    def _model(self, runtime: Runtime[RunContext]) -> BaseChatModel:
         """起草用的模型：当前对话选中的那个。
 
         跟主 agent 用同一个模型——用户切了供应商，起草就该跟着切。
         """
+        if self._default_model is None:
+            # 建图时没给默认模型：起草无从下手。正常路径不会走到这里
+            # （agent.py 一定会把 `default_model` 传进来）。
+            raise RuntimeError("起草验收标准需要模型，但建图时没有可用模型")
         return resolve_runtime_model(runtime, self._default_model)
 
 
-class GoalReviewMiddleware(AgentMiddleware):
+class GoalReviewMiddleware(AgentMiddleware[GoalFlowState, RunContext, Any]):
     """第 ② 段：把起草结果交给人审，通过后写进 rubric。
 
     挂在 `before_agent` 上：审阅没过之前，**主 agent 一眼都不许看**——它
@@ -193,7 +218,7 @@ class GoalReviewMiddleware(AgentMiddleware):
     name = "GoalReviewMiddleware"
     state_schema = GoalFlowState
 
-    def __init__(self, default_model: Any = None, *, enabled: bool = True) -> None:
+    def __init__(self, default_model: BaseChatModel | None = None, *, enabled: bool = True) -> None:
         """`enabled=False` 用于 fork 子 agent——见 `apply_goal_flow_policy()`。"""
         super().__init__()
         self._default_model = default_model
@@ -207,49 +232,49 @@ class GoalReviewMiddleware(AgentMiddleware):
         # 顺带解决另一个问题：重放时起草出的版本可能跟用户当时看到的那版
         # 不一样（模型每次起草结果不必相同），拿它当底稿就等于用户审的
         # 和最后定的不是一回事。复用同一份，两边就一致了。
-        self._redraft_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._redraft_cache: dict[tuple[str, str], GoalDraft] = {}
 
     # ------------------------------------------------------------ 同步路径
 
-    def before_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    def before_agent(self, state: GoalFlowState, runtime: Runtime[RunContext]) -> dict[str, Any] | None:
         """同步路径：挂起等审阅 → 按回答写 rubric。"""
         if not self._enabled:
             return None
         gen = self._review_gen(state)
-        send_value: Any = None
+        send_value: object = None
         while True:
             try:
                 kind, payload = gen.send(send_value)
             except StopIteration as stop:
                 return stop.value
             if kind == "redraft":
-                goal, feedback = payload
+                goal, feedback = cast("tuple[str, str]", payload)
                 send_value = self._redraft(goal, feedback, runtime)
             else:
-                send_value = interrupt(payload)
+                send_value = interrupt(cast("dict[str, Any]", payload))
 
     # ------------------------------------------------------------ 异步路径
 
-    async def abefore_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    async def abefore_agent(self, state: GoalFlowState, runtime: Runtime[RunContext]) -> dict[str, Any] | None:
         """异步路径：同上。"""
         if not self._enabled:
             return None
         gen = self._review_gen(state)
-        send_value: Any = None
+        send_value: object = None
         while True:
             try:
                 kind, payload = gen.send(send_value)
             except StopIteration as stop:
                 return stop.value
             if kind == "redraft":
-                goal, feedback = payload
+                goal, feedback = cast("tuple[str, str]", payload)
                 send_value = await self._aredraft(goal, feedback, runtime)
             else:
-                send_value = interrupt(payload)
+                send_value = interrupt(cast("dict[str, Any]", payload))
 
     # ------------------------------------------------------------ 内部
 
-    def _review_gen(self, state: Any) -> Any:
+    def _review_gen(self, state: GoalFlowState) -> Generator[GoalReviewStep, object, dict[str, Any] | None]:
         """审阅循环（生成器）。
 
         协议：
@@ -330,12 +355,12 @@ class GoalReviewMiddleware(AgentMiddleware):
             GOAL_ROUNDS_KEY: round_index - 1,
         }
 
-    def _redraft(self, goal: str, feedback: str, runtime: Any) -> dict[str, Any]:
+    def _redraft(self, goal: str, feedback: str, runtime: Runtime[RunContext]) -> GoalDraft:
         """同步重新起草（带缓存）。"""
         cached = self._redraft_cache.get((goal, feedback))
         if cached is not None:
             return cached
-        scout = build_scout_agent(resolve_runtime_model(runtime, self._default_model))
+        scout = build_scout_agent(self._model(runtime))
         result = scout.invoke(
             {"messages": [{"role": "user", "content": _scout_prompt(goal, feedback)}]}
         )
@@ -343,12 +368,12 @@ class GoalReviewMiddleware(AgentMiddleware):
         self._remember_redraft(goal, feedback, draft)
         return draft
 
-    async def _aredraft(self, goal: str, feedback: str, runtime: Any) -> dict[str, Any]:
+    async def _aredraft(self, goal: str, feedback: str, runtime: Runtime[RunContext]) -> GoalDraft:
         """异步重新起草（带缓存）。"""
         cached = self._redraft_cache.get((goal, feedback))
         if cached is not None:
             return cached
-        scout = build_scout_agent(resolve_runtime_model(runtime, self._default_model))
+        scout = build_scout_agent(self._model(runtime))
         result = await scout.ainvoke(
             {"messages": [{"role": "user", "content": _scout_prompt(goal, feedback)}]}
         )
@@ -356,14 +381,24 @@ class GoalReviewMiddleware(AgentMiddleware):
         self._remember_redraft(goal, feedback, draft)
         return draft
 
-    def _remember_redraft(self, goal: str, feedback: str, draft: dict[str, Any]) -> None:
+    def _model(self, runtime: Runtime[RunContext]) -> BaseChatModel:
+        """重新起草用的模型：跟起草同一个（当前对话选中的那个）。"""
+        if self._default_model is None:
+            # 建图时没给默认模型：起草无从下手。正常路径不会走到这里
+            # （agent.py 一定会把 `default_model` 传进来）。
+            raise RuntimeError("重新起草验收标准需要模型，但建图时没有可用模型")
+        return resolve_runtime_model(runtime, self._default_model)
+
+    def _remember_redraft(self, goal: str, feedback: str, draft: GoalDraft) -> None:
         """记下这次重起草的结果；缓存只留最近几条，别让它无限长。"""
         self._redraft_cache[(goal, feedback)] = draft
         while len(self._redraft_cache) > REDRAFT_CACHE_SIZE:
             self._redraft_cache.pop(next(iter(self._redraft_cache)))
 
 
-def build_goal_flow_middlewares(default_model: Any = None) -> list[AgentMiddleware]:
+def build_goal_flow_middlewares(
+    default_model: BaseChatModel | None = None,
+) -> list[AgentMiddleware[GoalFlowState, RunContext, Any]]:
     """构造 `/goal` 流程的两个中间件。
 
     **顺序不能换**：起草在前、审阅在后。框架把每个中间件的 `before_agent`
@@ -376,7 +411,7 @@ def build_goal_flow_middlewares(default_model: Any = None) -> list[AgentMiddlewa
     ]
 
 
-def apply_goal_flow_policy(spec: dict[str, Any]) -> dict[str, Any]:
+def apply_goal_flow_policy(spec: SubAgent) -> SubAgent:
     """给子 agent 规格补上「别在子图里挂起」的策略。
 
     `mode="fork"` 的子 agent 会继承父级**全部 middleware**（deepagents
@@ -392,20 +427,23 @@ def apply_goal_flow_policy(spec: dict[str, Any]) -> dict[str, Any]:
         return spec
 
     middleware = list(spec.get("middleware", []))
-    return {
-        **spec,
-        "middleware": [
-            *middleware,
-            # 放在最后：万一规格里已经有同名实例，dict 合并时后写入的值生效
-            GoalDraftMiddleware(enabled=False),
-            GoalReviewMiddleware(enabled=False),
-        ],
-    }
+    return cast(
+        "SubAgent",
+        {
+            **spec,
+            "middleware": [
+                *middleware,
+                # 放在最后：万一规格里已经有同名实例，dict 合并时后写入的值生效
+                GoalDraftMiddleware(enabled=False),
+                GoalReviewMiddleware(enabled=False),
+            ],
+        },
+    )
 
 
 # ---------------------------------------------------------------- 辅助
 
-def _goal_of(state: Any) -> str | None:
+def _goal_of(state: GoalFlowState) -> str | None:
     """从最近一条用户消息里解析出 `/goal` 的目标。
 
     不是 goal 命令返回 None；`/goal` 后面没跟内容也返回 None（起草 agent
@@ -414,8 +452,6 @@ def _goal_of(state: Any) -> str | None:
     **只看最近一条用户消息**：图恢复时消息历史还在，但那会儿已经审阅过了
     （状态里有 `scode_goal_reviewed`），不该重复起草。
     """
-    if not hasattr(state, "get"):
-        return None
     messages = state.get("messages")
     if not isinstance(messages, list):
         return None
@@ -433,15 +469,13 @@ def _goal_of(state: Any) -> str | None:
     return None
 
 
-def _draft_of(state: Any) -> dict[str, Any] | None:
+def _draft_of(state: GoalFlowState) -> GoalDraft | None:
     """状态里已起草的结果。"""
-    if not hasattr(state, "get"):
-        return None
     draft = state.get(GOAL_DRAFT_KEY)
     return draft if isinstance(draft, dict) else None
 
 
-def _draft_ready(state: Any, goal: str) -> bool:
+def _draft_ready(state: GoalFlowState, goal: str) -> bool:
     """这个目标是不是已经起草过了（正在等审阅）。"""
     draft = _draft_of(state)
     if not draft:
@@ -451,14 +485,12 @@ def _draft_ready(state: Any, goal: str) -> bool:
     return not _reviewed(state)
 
 
-def _reviewed(state: Any) -> bool:
+def _reviewed(state: GoalFlowState) -> bool:
     """这次 goal 已经审阅过了。"""
-    if not hasattr(state, "get"):
-        return False
     return bool(state.get(GOAL_REVIEWED_KEY))
 
 
-def _criteria_list(raw: Any) -> list[str]:
+def _criteria_list(raw: object) -> list[str]:
     """把标准列表归一成去掉空行的字符串列表。"""
     if not isinstance(raw, list):
         return []
@@ -481,7 +513,7 @@ def _scout_prompt(goal: str, feedback: str) -> str:
     return f"{goal}\n\n上一版验收标准的问题（用户指出）：\n{feedback}\n\n请重新起草。"
 
 
-def _normalize_draft(result: Any) -> dict[str, Any]:
+def _normalize_draft(result: object) -> GoalDraft:
     """从侦察 agent 的返回里取出 `objective` 和 `criteria`。
 
     结构化输出不保证一定带这两个字段——模型偶尔会漏。取不到就退回
@@ -490,7 +522,7 @@ def _normalize_draft(result: Any) -> dict[str, Any]:
     objective = ""
     criteria: list[str] = []
 
-    payload: Any = result
+    payload: object = result
     if isinstance(result, dict):
         # create_agent 的结构化输出落在 state 的 structured_response 上
         structured = result.get("structured_response")

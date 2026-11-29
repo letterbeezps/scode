@@ -35,7 +35,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from langchain_core.language_models import BaseChatModel
+from langgraph.graph.state import CompiledStateGraph
 
 from deepagents.middleware.filesystem import FsToolName, FilesystemMiddleware
 
@@ -92,7 +93,7 @@ SCOUT_SYSTEM_PROMPT = """你是一个验收标准起草员。
 """
 
 
-def build_scout_agent(model: Any) -> Any:
+def build_scout_agent(model: BaseChatModel) -> CompiledStateGraph:
     """构造只读侦察 agent。
 
     `model` 是起草用的模型实例（通常是当前选中的对话模型）。

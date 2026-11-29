@@ -43,10 +43,19 @@ rubric 喂给 grader**，主 agent 在干活的时候**看不到验收标准**�
 from __future__ import annotations
 
 import logging
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+)
 from langchain_core.messages import SystemMessage
+from langgraph.runtime import Runtime
+
+from stupid_code.graph.run_context import RunContext
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +84,79 @@ before_agent 节点就不再挂起（哪怕用户后来把 rubric 清了、哪�
 
 GOAL_ROUNDS_KEY = "scode_goal_rounds"
 """图状态里放「已经打回重写了几轮」。"""
+
+
+class GoalDraft(TypedDict):
+    """起草出来的验收标准（还没定稿）。
+
+    侦察 agent 的结构化输出就是 `objective` + `criteria` 两个字段；写进
+    图状态时后端再补上 `goal`（用户原话里的目标）。
+    """
+
+    objective: str
+    """把用户目标说清楚的一句话（补上了侦察到的上下文）。"""
+
+    criteria: list[str]
+    """验收标准列表，每条一个能单独核验的可观察结果。"""
+
+    goal: NotRequired[str]
+    """用户原话里的目标（`/goal` 后面那截）。
+
+    只有**写进图状态**那份有——侦察 agent 的原始返回里没有，是后端
+    在写状态时补的。
+    """
+
+
+class GoalReviewDecision(TypedDict):
+    """用户对审阅卡片的回答。"""
+
+    action: Literal["accept", "edit", "reject"]
+    """接受 / 改过 / 打回重写。"""
+
+    criteria: NotRequired[list[str]]
+    """用户点头的那几条标准（接受和修改时才有）。"""
+
+    feedback: NotRequired[str]
+    """打回时给的反馈（只有打回时才有）。"""
+
+
+class GoalReviewPayload(TypedDict):
+    """审阅卡片的中断载荷——发给前端的那份。"""
+
+    type: str
+    """固定是 `GOAL_REVIEW_TYPE`；前端靠它跟另外两种中断区分。"""
+
+    goal: str
+    """用户原始目标。"""
+
+    objective: str
+    """侦察 agent 整理过的目标。"""
+
+    criteria: list[str]
+    """起草出来的验收标准。"""
+
+    round: int
+    """第几轮审阅（1 = 第一版草稿）。"""
+
+    max_rounds: int
+    """最多允许打回几轮。"""
+
+    feedback: str
+    """上一轮打回时用户给的反馈（第一轮是空串）。"""
+
+
+class GoalContextState(AgentState):
+    """主 agent 的图状态里，`/goal` 流程要读的那几个键。
+
+    **只作类型标注用，不注册成 `state_schema`**：
+    - `rubric` 由框架的 `RubricMiddleware` 声明（它的 `RubricState`），
+    - `scode_goal_draft` 由 `graph/goal_flow.py` 的 `GoalFlowState` 声明。
+
+    这里只是把「这两个键存在」写进类型里，省得读代码时满屏 `Any`。
+    """
+
+    rubric: NotRequired[str]
+    scode_goal_draft: NotRequired[GoalDraft]
 
 GOAL_SYSTEM_PROMPT = """## 验收标准
 
@@ -114,8 +196,11 @@ GOAL_OBJECTIVE_PROMPT = """## 任务目标
 """
 
 
-class GoalContextMiddleware(AgentMiddleware):
+class GoalContextMiddleware(AgentMiddleware[GoalContextState, RunContext, Any]):
     """把目标与验收标准注入主 agent 的系统提示词。
+
+    三个泛型参数：`state` 是主 agent 的图状态、`context` 是 run 的任务参数
+    （`RunContext`）、`response` 用 `Any`——主 agent 没有结构化输出。
 
     **只在有内容时注入**：既没有目标也没有 rubric 的 run，这个中间件等于不存在
     ——不追加任何提示词块，不改请求。这是绝大多数 run 的情况。
@@ -131,21 +216,21 @@ class GoalContextMiddleware(AgentMiddleware):
 
     def wrap_model_call(
         self,
-        request: Any,
-        handler: Any,
-    ) -> Any:
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
         """同步路径：把目标与验收标准拼进系统提示词。"""
         return handler(self._with_criteria(request))
 
     async def awrap_model_call(
         self,
-        request: Any,
-        handler: Any,
-    ) -> Any:
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
         """异步路径：同上。"""
         return await handler(self._with_criteria(request))
 
-    def _with_criteria(self, request: Any) -> Any:
+    def _with_criteria(self, request: ModelRequest[RunContext]) -> ModelRequest[RunContext]:
         """有目标或标准就往系统提示词里追加一块，没有就原样返回请求。"""
         objective = _objective_of(request.state)
         criteria = _criteria_of(request.state)
@@ -173,7 +258,7 @@ class GoalContextMiddleware(AgentMiddleware):
         return request.override(system_message=new_system)
 
 
-def _criteria_of(state: Any) -> str:
+def _criteria_of(state: GoalContextState) -> str:
     """从图状态里读验收标准原文。
 
     读不到（没设标准 / 状态不是 mapping）就返回空串——调用方据此跳过注入。
@@ -186,7 +271,7 @@ def _criteria_of(state: Any) -> str:
     return raw.strip()
 
 
-def _objective_of(state: Any) -> str:
+def _objective_of(state: GoalContextState) -> str:
     """从图状态里读目标正文（`/goal` 流程起草时整理的那句）。"""
     if not hasattr(state, "get"):
         return ""
@@ -262,7 +347,7 @@ def build_goal_review_payload(
     round_index: int = 1,
     max_rounds: int = MAX_REDRAFT_ROUNDS,
     feedback: str = "",
-) -> dict[str, Any]:
+) -> GoalReviewPayload:
     """构造起草完的审阅载荷（给 `interrupt()` 用）。
 
     前端从 `__interrupt__` 里读这个载荷，渲染成一张卡片：可以接受、可以改、
@@ -282,7 +367,7 @@ def build_goal_review_payload(
     }
 
 
-def parse_goal_review(resume: Any) -> dict[str, Any]:
+def parse_goal_review(resume: object) -> GoalReviewDecision:
     """解析用户对审阅卡片的回答。
 
     三种回答：
@@ -293,6 +378,9 @@ def parse_goal_review(resume: Any) -> dict[str, Any]:
       真正点头的那版）。
     - `{"action": "edit", "criteria": [...]}` —— 改了，用改后的
     - `{"action": "reject", "feedback": "..."}` —— 打回，带反馈重新起草
+
+    `resume` 是**客户端回传的东西**，形状不受控（可能整个不是 dict），所以
+    参数类型是 `object`——下面逐层检查。
     """
     raw = resume
     if isinstance(raw, dict) and isinstance(raw.get("value"), dict):
@@ -305,7 +393,7 @@ def parse_goal_review(resume: Any) -> dict[str, Any]:
         # 认不出来就当接受——宁可往下走，也别让图卡在这里
         return {"action": "accept"}
 
-    result: dict[str, Any] = {"action": action}
+    result: GoalReviewDecision = {"action": cast('GoalReviewDecision["action"]', action)}
     criteria = raw.get("criteria")
     if isinstance(criteria, list):
         cleaned = [str(c).strip() for c in criteria if str(c).strip()]
