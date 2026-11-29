@@ -24,6 +24,33 @@ prompt 缓存前缀，放摘要里则「几次压缩才动一次」。
 **为什么不从消息里解析清单**：`write_todos` 的工具返回只在**第一次**压缩前存在
 于消息里，第一次压缩后就没了——长任务恰恰会压缩好几次。
 
+## 摘要正文不流给前端
+
+摘要是在后端生成的中间产物，**不该出现在聊天里**。但平台的 `messages` 档会把
+图里**每一次**模型调用的输出都推出去（不只主 agent 那次），摘要的正文于是被
+当成 assistant 的发言显示出来——用户发一条 `/compaction`，屏幕上就冒出来一整段
+「## SESSION INTENT / ## SUMMARY …」格式的摘要。
+
+框架给的开关是 `langgraph.constants.TAG_NOSTREAM`：带这个标签的模型调用不进
+`messages` 档。摘要那次调用打上这个标签，问题就没了（见 `_nostream_config`）。
+
+## 摘要别长得像用户在说话
+
+框架把摘要写成一条 `HumanMessage`，内容是英文模板
+`You are in the middle of a conversation that has been summarized...`。
+它以「用户发言」的形态进模型上下文，模型就当成用户刚说的话来回应。
+
+`_build_new_messages_with_path` 把它换成中文并标注「[系统插入 · 历史对话摘要]」，
+模型知道它不是用户在说话，也就不会去回应或复述它。**摘要正文一字不改**——
+它仍然是模型后续唯一的上下文来源，压缩后用户再问「我们之前聊了什么」，
+模型要能引用它。规则只管「别复述」，不管「别用」。
+
+## 前端怎么知道压缩过
+
+框架把压缩事件写进 `_summarization_event`，那是**私有**状态（被排除在图的输出
+schema 之外），前端从 `updates` 流里读不到。这里另开一个公开通道
+`scode_compaction`（见 `COMPACTION_STATE_KEY`），内容一样但不带摘要正文。
+
 细节见 AGENTS.md 第 14 条、`docs/backend/backend.md` §3.11。
 """
 
@@ -32,7 +59,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, NotRequired
 
 from langchain.agents.middleware.types import (
     ExtendedModelResponse,
@@ -44,12 +71,16 @@ from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AnyMessage, HumanMessage, ToolMessage, get_buffer_string
 from langchain_core.runnables import Runnable, RunnableConfig
+from langgraph.config import get_config
+from langgraph.constants import TAG_NOSTREAM
 from langgraph.types import Command
 
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.summarization import (
     DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
+    SUMMARIZATION_EVENT_KEY,
     SummarizationMiddleware,
+    SummarizationState,
     SummarizationToolMiddleware,
     compute_summarization_defaults,
 )
@@ -61,6 +92,18 @@ logger = logging.getLogger(__name__)
 
 COMPACTION_COMMAND = "/compaction"
 """前端 `/` 菜单里的命令文本。与前端 web/src/lib/commands.ts 保持一致。"""
+
+COMPACTION_STATE_KEY = "scode_compaction"
+"""图状态里存「最近一次压缩」的**公开**通道。
+
+**为什么不用框架那个 `_summarization_event`**：它是 `PrivateStateAttr`
+（`OmitFromSchema(input=True, output=True)`），被排除在图的输出 schema 之外——
+前端从 `updates` 流里读不到它，只能在 `/threads/{id}/state` 的原始 values 里
+翻（而且那条路只在刷新后走得到）。这里另开一个普通字段，内容一样
+（`cutoff_index` + `file_path`，不带摘要正文），前端实时能读、刷新后也能读。
+
+跟 `scode_subagent_sessions` 是同一套路：普通字段，不是私有字段。
+"""
 
 
 CURRENT_TODOS: ContextVar[list[dict[str, Any]] | None] = ContextVar(
@@ -101,6 +144,96 @@ _TODO_STATUS_LABELS = {
     "completed": "已完成",
 }
 """`write_todos` 的三种状态 → 摘要里显示的中文标签。"""
+
+
+class CompactionState(SummarizationState):
+    """图状态：在框架的压缩状态之外，多一个**公开**的压缩通知字段。
+
+    框架的 `SummarizationState` 里那两个键（`_summarization_event`、
+    `_summarization_session_id`）都是 `PrivateStateAttr`——被排除在图的输出
+    schema 之外，前端读不到。这里加的 `scode_compaction` 是普通字段，
+    前端从 `updates` 流和 `/threads/{id}/state` 都能读。
+    """
+
+    scode_compaction: NotRequired[dict[str, Any] | None]
+    """最近一次压缩的通知：`{"cutoff_index": int, "file_path": str | None}`。
+
+    `cutoff_index` 是被摘要换掉的消息条数（也是它在 `state["messages"]`
+    里的绝对下标）；`file_path` 是原文落盘的虚拟路径，落盘失败时是 null。
+    """
+
+
+def _nostream_config() -> RunnableConfig:
+    """给摘要那次模型调用打上 `nostream` 标签。
+
+    **为什么**：摘要是在后端生成的中间产物，**不该流给前端**。平台的
+    `messages` 档会把图里**每一次**模型调用的输出都推出去（不只主 agent
+    那次），摘要的正文于是被当成 assistant 的发言显示在聊天里——用户发一条
+    `/compaction`，屏幕上就冒出来一整段「## SESSION INTENT / ## SUMMARY …」
+    格式的摘要。
+
+    框架给的开关是 `langgraph.constants.TAG_NOSTREAM`：带这个标签的模型
+    调用不进 `messages` 档（见 `langgraph/pregel/_messages.py` 的
+    `on_chat_model_start`）。这里保留原有的 tags 再加一个，别把节点标签弄丢。
+
+    拿不到当前配置时（不在 runnable 上下文里，比如单测直接调）就返回空配置，
+    顶多是摘要又流出去，不影响别的。
+    """
+    try:
+        ambient = get_config()
+    except RuntimeError:
+        return {}
+    tags = [tag for tag in (ambient.get("tags") or []) if tag != TAG_NOSTREAM]
+    tags.append(TAG_NOSTREAM)
+    return {"tags": tags}
+
+
+def _public_compaction(event: Any) -> dict[str, Any] | None:
+    """把框架的压缩事件抄成前端要的那份（不带摘要正文）。
+
+    摘要正文只活在模型上下文里，前端不渲染它——`values.messages` 里从没有
+    摘要气泡。（摘要正文曾经漏进聊天，是另一条路：摘要那次模型调用没打
+    `nostream` 标签，被平台的 `messages` 档推了出来。见 `_nostream_config`。）
+    """
+    if not isinstance(event, dict):
+        return None
+    cutoff = event.get("cutoff_index")
+    if not isinstance(cutoff, int):
+        return None
+    file_path = event.get("file_path")
+    return {
+        "cutoff_index": cutoff,
+        "file_path": file_path if isinstance(file_path, str) and file_path else None,
+    }
+
+
+def _attach_compaction_notice(result: Any) -> None:
+    """把压缩事件抄一份到公开通道，让前端读得到。
+
+    框架把压缩事件写进 `_summarization_event`（私有，前端读不到）。这里
+    在中间件自己的 `Command.update` 里**追加**一个公开键——同一个 update
+    一起写进图状态，不用额外的节点。
+
+    **收两种形态**：
+    - `ExtendedModelResponse`（`wrap_model_call` 的返回值）：事件在它的
+      `command.update` 里；
+    - `Command` 本身（`wrap_tool_call` 的返回值，工具触发的压缩）：事件直接
+      在 `update` 里。
+
+    **就地改 `update` 字典**：`ExtendedModelResponse` 不是 frozen dataclass，
+    `Command.update` 也是普通 dict，改它不影响框架读事件。
+    """
+    command = getattr(result, "command", None)
+    if command is None and hasattr(result, "update"):
+        command = result
+    if command is None:
+        return
+    update = getattr(command, "update", None)
+    if not isinstance(update, dict):
+        return
+    notice = _public_compaction(update.get(SUMMARIZATION_EVENT_KEY))
+    if notice is not None:
+        update[COMPACTION_STATE_KEY] = notice
 
 
 def _todos_of(state: Any) -> list[dict[str, Any]] | None:
@@ -238,6 +371,18 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
             return {"max_tokens": SUMMARY_MAX_TOKENS}
         return {}
 
+    def _summary_call(self, model: BaseChatModel, prompt: str, **kwargs: Any) -> Any:
+        """调摘要模型：带 `nostream` 标签，别把摘要正文流给前端。
+
+        见 `_nostream_config` 的说明——平台的 `messages` 档会把图里每一次
+        模型调用都推出去，摘要的正文会被当成 assistant 的发言显示出来。
+        """
+        return model.invoke(prompt, config=_nostream_config(), **kwargs)
+
+    async def _asummary_call(self, model: BaseChatModel, prompt: str, **kwargs: Any) -> Any:
+        """异步版的 `_summary_call`。"""
+        return await model.ainvoke(prompt, config=_nostream_config(), **kwargs)
+
     def _finalize(self, summary: str) -> str:
         """把当前任务清单拼到摘要末尾。
 
@@ -257,13 +402,13 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
         model = self._resolve()
         call_kwargs = self._invoke_kwargs(model)
         try:
-            return self._finalize(model.invoke(self._render_prompt(input), **call_kwargs).text.strip())
+            return self._finalize(self._summary_call(model, self._render_prompt(input), **call_kwargs).text.strip())
         except ContextOverflowError:
             # 切到的模型上下文窗口比建图时那个小 → 摘要提示词超预算。
             # 只留较近的一半再试一次（完整历史已经落到 conversation_history 文件里）
             half = input[len(input) // 2 :]
             return self._finalize(
-                model.invoke(self._render_prompt(half), **call_kwargs).text.strip()
+                self._summary_call(model, self._render_prompt(half), **call_kwargs).text.strip()
             )
 
     async def ainvoke(
@@ -276,11 +421,11 @@ class _RuntimeSummaryRunnable(Runnable[list[AnyMessage], str]):
         model = self._resolve()
         call_kwargs = self._invoke_kwargs(model)
         try:
-            response = await model.ainvoke(self._render_prompt(input), **call_kwargs)
+            response = await self._asummary_call(model, self._render_prompt(input), **call_kwargs)
             return self._finalize(response.text.strip())
         except ContextOverflowError:
             half = input[len(input) // 2 :]
-            response = await model.ainvoke(self._render_prompt(half), **call_kwargs)
+            response = await self._asummary_call(model, self._render_prompt(half), **call_kwargs)
             return self._finalize(response.text.strip())
 
 
@@ -294,8 +439,12 @@ class CompactionMiddleware(SummarizationMiddleware):
       自带的那一份，而不是多出一份（别名的取法见 `_framework_summary_name`）
     - `_should_summarize()`：用户这轮发了 `/compaction` 就强制压缩
     - `wrap_model_call` / `awrap_model_call`：把当前清单放进 `CURRENT_TODOS`，
-      摘要器据此把清单拼进摘要（见模块 docstring）
+      摘要器据此把清单拼进摘要（见模块 docstring），并把压缩事件抄一份到
+      公开通道 `scode_compaction`（前端读得到，见 `COMPACTION_STATE_KEY`）
     """
+
+    state_schema = CompactionState
+    """多带一个公开字段 `scode_compaction`，前端从 `updates` 流里读得到。"""
 
     @property
     def name(self) -> str:
@@ -322,7 +471,9 @@ class CompactionMiddleware(SummarizationMiddleware):
         """同步路径：压缩期间把当前清单放进 contextvar。"""
         token = CURRENT_TODOS.set(_todos_of(request.state))
         try:
-            return super().wrap_model_call(request, handler)
+            response = super().wrap_model_call(request, handler)
+            _attach_compaction_notice(response)
+            return response
         finally:
             CURRENT_TODOS.reset(token)
 
@@ -334,9 +485,48 @@ class CompactionMiddleware(SummarizationMiddleware):
         """异步路径：压缩期间把当前清单放进 contextvar。"""
         token = CURRENT_TODOS.set(_todos_of(request.state))
         try:
-            return await super().awrap_model_call(request, handler)
+            response = await super().awrap_model_call(request, handler)
+            _attach_compaction_notice(response)
+            return response
         finally:
             CURRENT_TODOS.reset(token)
+
+    def _build_new_messages_with_path(self, summary: str, file_path: str | None) -> list[AnyMessage]:
+        """把框架的英文模板换成中文，并标注这是**系统插入**的上下文。
+
+        **为什么改**：框架默认把摘要写成一条 `HumanMessage`，内容是
+        `You are in the middle of a conversation that has been summarized...`。
+        它以「用户发言」的形态进模型上下文，模型就当成用户刚说的话来回应——
+        摘要里问「接下来要做什么」，模型可能就接着往下做了。
+
+        改成中文 + 明确标注「系统插入的历史摘要」之后，模型知道它不是用户在
+        说话，也就不会去回应它。
+
+        **摘要正文一字不改**：它仍然是模型后续唯一的上下文来源，压缩后用户再问
+        「我们之前聊了什么」，模型要能引用它。规则只管「别复述」，不管「别用」。
+
+        **这条改的是模型那边，聊天界面那边的摘要泄漏是另一回事**
+        （摘要那次模型调用没打 `nostream` 标签，见 `_nostream_config`）。
+        """
+        if file_path is not None:
+            content = f"""\
+[系统插入 · 历史对话摘要]
+之前的对话已经被压缩，下面是压缩后的摘要。
+
+完整原文保存在 {file_path}，需要细节时可以用 read_file 读回来。
+
+<summary>
+{summary}
+</summary>"""
+        else:
+            content = f"[系统插入 · 历史对话摘要]\n\n之前的对话已经被压缩。\n\n<summary>\n{summary}\n</summary>"
+
+        return [
+            HumanMessage(
+                content=content,
+                additional_kwargs={"lc_source": "summarization"},
+            )
+        ]
 
     def _should_summarize(self, messages: list[AnyMessage], total_tokens: int) -> bool:
         """要不要压缩。
@@ -380,7 +570,9 @@ class _TodoAwareCompactionToolMiddleware(SummarizationToolMiddleware):
         """同步路径：工具执行期间把当前清单放进 contextvar。"""
         token = CURRENT_TODOS.set(_todos_of(request.state))
         try:
-            return handler(request)
+            result = handler(request)
+            _attach_compaction_notice(result)
+            return result
         finally:
             CURRENT_TODOS.reset(token)
 
@@ -392,7 +584,9 @@ class _TodoAwareCompactionToolMiddleware(SummarizationToolMiddleware):
         """异步路径：工具执行期间把当前清单放进 contextvar。"""
         token = CURRENT_TODOS.set(_todos_of(request.state))
         try:
-            return await handler(request)
+            result = await handler(request)
+            _attach_compaction_notice(result)
+            return result
         finally:
             CURRENT_TODOS.reset(token)
 
