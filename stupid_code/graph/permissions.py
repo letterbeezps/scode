@@ -22,8 +22,10 @@ from typing import Annotated, Any, NotRequired
 from langchain.agents.middleware import InterruptOnConfig
 from langchain.agents.middleware.types import AgentMiddleware, AgentState, PrivateStateAttr
 from langchain.tools.tool_node import ToolCallRequest
+from langchain_core.messages import ToolCall
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
+from langgraph.runtime import Runtime
 
 from stupid_code.graph.memory_compact import COMPACTION_STATE_KEY, describe_compaction
 from stupid_code.graph.paths import (
@@ -36,7 +38,7 @@ from stupid_code.graph.paths import (
     legacy_user_memory_path,
     user_memory_path,
 )
-from stupid_code.graph.run_context import run_context_of
+from stupid_code.graph.run_context import RunContext, run_context_of
 from stupid_code.graph.workspace import (
     WorkspaceError,
     WorkspacePaths,
@@ -84,7 +86,7 @@ class PermissionState(AgentState):
     scode_permission_level: NotRequired[Annotated[str, PrivateStateAttr]]
 
 
-class PermissionLevelMiddleware(AgentMiddleware[Any, Any, Any]):
+class PermissionLevelMiddleware(AgentMiddleware[PermissionState, RunContext, Any]):
     """开跑前把权限档位记进 state，让 `when` 谓词有个稳定的判据。
 
     **为什么不能只读运行配置**：框架的 `when` 谓词在恢复时会再跑一次，且要求
@@ -100,8 +102,8 @@ class PermissionLevelMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def before_agent(
         self,
-        state: Any,
-        runtime: Any,
+        state: PermissionState,
+        runtime: Runtime[RunContext],
         config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """同步路径：记下这一轮的档位。"""
@@ -110,8 +112,8 @@ class PermissionLevelMiddleware(AgentMiddleware[Any, Any, Any]):
 
     async def abefore_agent(
         self,
-        state: Any,
-        runtime: Any,
+        state: PermissionState,
+        runtime: Runtime[RunContext],
         config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """异步路径：同上（不碰文件系统，没有 blockbuster 风险）。"""
@@ -320,7 +322,11 @@ def should_interrupt_memory(request: ToolCallRequest) -> bool:
     return is_memory_path(_file_path_of(request), _workspace_paths())
 
 
-def _describe_memory(tool_call: dict[str, Any], state: Any, runtime: Any) -> str:
+def _describe_memory(
+    tool_call: ToolCall,
+    state: AgentState[Any],
+    runtime: Runtime[RunContext],
+) -> str:
     """写记忆的确认卡片说明：写哪个文件、什么作用域、影响多大、内容是什么。"""
     args = tool_call.get("args")
     if not isinstance(args, dict):
@@ -380,7 +386,11 @@ def _workspace_hint() -> str:
         return ""
 
 
-def _describe_execute(tool_call: dict[str, Any], state: Any, runtime: Any) -> str:
+def _describe_execute(
+    tool_call: ToolCall,
+    state: AgentState[Any],
+    runtime: Runtime[RunContext],
+) -> str:
     """`execute` 的确认卡片说明：命令 + 命中的危险原因 + 工作目录。"""
     args = tool_call.get("args")
     command = args.get("command") if isinstance(args, dict) else None
@@ -396,7 +406,11 @@ def _describe_execute(tool_call: dict[str, Any], state: Any, runtime: Any) -> st
     return "\n\n".join(parts)
 
 
-def _describe_delete(tool_call: dict[str, Any], state: Any, runtime: Any) -> str:
+def _describe_delete(
+    tool_call: ToolCall,
+    state: AgentState[Any],
+    runtime: Runtime[RunContext],
+) -> str:
     """`delete` 的确认卡片说明：删什么 + 不可撤销。"""
     args = tool_call.get("args")
     path = args.get("file_path") if isinstance(args, dict) else None
@@ -442,10 +456,16 @@ def _mcp_server_of(tool: BaseTool) -> str:
     return server if isinstance(server, str) else "unknown"
 
 
-def _describe_mcp(server: str) -> Callable[[dict[str, Any], Any, Any], str]:
+def _describe_mcp(
+    server: str,
+) -> Callable[[ToolCall, AgentState[Any], Runtime[RunContext]], str]:
     """MCP 工具的确认卡片说明：来自哪个服务器 + 完整参数。"""
 
-    def describe(tool_call: dict[str, Any], state: Any, runtime: Any) -> str:
+    def describe(
+        tool_call: ToolCall,
+        state: AgentState[Any],
+        runtime: Runtime[RunContext],
+    ) -> str:
         args = tool_call.get("args")
         rendered = (
             json.dumps(args, ensure_ascii=False, indent=2, default=str) if args else "{}"
@@ -486,7 +506,11 @@ def should_interrupt_compaction(request: ToolCallRequest) -> bool:
     return _level_of(request) != LEVEL_AUTO
 
 
-def _describe_compaction(tool_call: dict[str, Any], state: Any, runtime: Any) -> str:
+def _describe_compaction(
+    tool_call: ToolCall,
+    state: AgentState[Any],
+    runtime: Runtime[RunContext],
+) -> str:
     """整理记忆的确认卡片说明：折叠前后对比 + 折叠后的全文。
 
     折叠结果在图状态里（`memory_compact.py` 算好写进去的），说明函数直接从

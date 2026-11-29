@@ -18,14 +18,21 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 
-from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, ModelResponse
+from deepagents import SubAgent
+from langchain.agents.middleware.types import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+)
 from langchain_core.language_models import BaseChatModel
 from langgraph.config import get_config
+from langgraph.runtime import Runtime
 
 from stupid_code.config.model import build_model_by_spec, load_config
-from stupid_code.graph.run_context import run_context_of
+from stupid_code.graph.run_context import RunContext, run_context_of
 from stupid_code.graph.workspace import configurable_of
 
 logger = logging.getLogger(__name__)
@@ -97,7 +104,7 @@ def resolve_runtime_model(runtime: Any, default_model: BaseChatModel) -> BaseCha
     return default_model if model is None else model
 
 
-class ChatModelSwitchMiddleware(AgentMiddleware[Any, Any, Any]):
+class ChatModelSwitchMiddleware(AgentMiddleware[AgentState[Any], RunContext, Any]):
     """把 `request.model` 换成用户在界面上选中的那个模型。
 
     同时实现同步与异步两个钩子：langgraph dev 走异步（astream），
@@ -116,26 +123,29 @@ class ChatModelSwitchMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def wrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
         """同步路径：换掉 request.model 再交给 handler。"""
         return handler(self._request_with_selected_model(request))
 
     async def awrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
         """异步路径：换掉 request.model 再交给 handler。"""
         return await handler(self._request_with_selected_model(request))
 
-    def _request_with_selected_model(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+    def _request_with_selected_model(
+        self,
+        request: ModelRequest[RunContext],
+    ) -> ModelRequest[RunContext]:
         """选中了可用模型就替换 request.model，否则原样返回。"""
         model = self._model_for_request(request.runtime)
         return request if model is None else request.override(model=model)
 
-    def _model_for_request(self, runtime: Any) -> BaseChatModel | None:
+    def _model_for_request(self, runtime: Runtime[RunContext]) -> BaseChatModel | None:
         """这次模型调用该不该换模型。
 
         返回 None 表示「不切换」：禁用实例（fork 子 agent）、没选模型、或者选了
@@ -147,7 +157,7 @@ class ChatModelSwitchMiddleware(AgentMiddleware[Any, Any, Any]):
         return _select_model(run_context_of(runtime).model)
 
 
-def apply_model_switch_policy(spec: dict[str, Any]) -> dict[str, Any]:
+def apply_model_switch_policy(spec: SubAgent) -> SubAgent:
     """给子 agent 规格补上「该不该跟着切模型」的策略。
 
     `mode="fork"` 的子 agent 会继承父 agent 的**全部 middleware**
@@ -166,11 +176,14 @@ def apply_model_switch_policy(spec: dict[str, Any]) -> dict[str, Any]:
         return spec
 
     middleware = list(spec.get("middleware", []))
-    return {
-        **spec,
-        "middleware": [
-            *middleware,
-            # 放在最后：万一规格里已经有同名实例，dict 合并时后写入的值生效
-            ChatModelSwitchMiddleware(enabled=False),
-        ],
-    }
+    return cast(
+        "SubAgent",
+        {
+            **spec,
+            "middleware": [
+                *middleware,
+                # 放在最后：万一规格里已经有同名实例，dict 合并时后写入的值生效
+                ChatModelSwitchMiddleware(enabled=False),
+            ],
+        },
+    )

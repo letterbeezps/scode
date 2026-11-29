@@ -43,8 +43,15 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, ModelResponse
+from langchain.agents.middleware.types import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+)
 from langchain_core.messages import AIMessage, AnyMessage
+
+from stupid_code.graph.run_context import RunContext
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +122,7 @@ def strip_thinking(messages: list[AnyMessage]) -> list[AnyMessage]:
     return out if changed else messages
 
 
-class ThinkingHistoryMiddleware(AgentMiddleware[Any, Any, Any]):
+class ThinkingHistoryMiddleware(AgentMiddleware[AgentState[Any], RunContext, Any]):
     """发模型前剥掉历史里的思考块。
 
     同步与异步两个钩子都实现：langgraph dev 走异步，本地脚本走同步，
@@ -126,7 +133,10 @@ class ThinkingHistoryMiddleware(AgentMiddleware[Any, Any, Any]):
         super().__init__()
         self._enabled = enabled
 
-    def _request_without_thinking(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+    def _request_without_thinking(
+        self,
+        request: ModelRequest[RunContext],
+    ) -> ModelRequest[RunContext]:
         if not self._enabled:
             return request
         stripped = strip_thinking(request.messages)
@@ -140,16 +150,16 @@ class ThinkingHistoryMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def wrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
         """同步路径：剥完再发。"""
         return handler(self._request_without_thinking(request))
 
     async def awrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
         """异步路径：剥完再发。"""
         return await handler(self._request_without_thinking(request))

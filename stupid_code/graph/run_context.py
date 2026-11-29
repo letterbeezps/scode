@@ -47,9 +47,14 @@ _CONTEXT_FIELDS = frozenset(RunContext.__dataclass_fields__)
 def run_context_of(runtime: Any) -> RunContext:
     """把 `runtime.context` 归一成 `RunContext`。
 
-    主 agent 声明了 `context_schema`，拿到的就是 `RunContext` 实例；
-    但 fork 子 agent 的图没有这个 schema，`runtime.context` 可能是普通 dict。
-    两种情况都兼容，拿不到就用全默认值（等价于「什么都没传」）。
+    **正常情况下拿到的就是 `RunContext` 实例**：主 agent 声明了
+    `context_schema`，子 agent 的图虽然自己没有 schema，但 langgraph 会把
+    父 runtime 合并进来（`Runtime.merge` 里 `other.context or self.context`，
+    子图自己没值就回落到父的）——所以子 agent 里读到的也是**同一个实例**。
+
+    这里的 dict 分支是**兜底**，不是常态：拿不到 context、或框架换了合并
+    行为时，用 dict 里认识的字段拼一个；连 dict 都不是就返回全默认值
+    （等价于「什么都没传」）。
     """
     context = getattr(runtime, "context", None)
     if isinstance(context, RunContext):

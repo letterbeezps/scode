@@ -15,9 +15,10 @@ from typing import Annotated, Any, NotRequired
 from deepagents.middleware.skills import SkillsMiddleware, SkillsState
 from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.runnables import RunnableConfig
+from langgraph.runtime import Runtime
 
 from stupid_code.graph.paths import GLOBAL_SKILLS_ROUTE
-from stupid_code.graph.run_context import run_context_of
+from stupid_code.graph.run_context import RunContext, run_context_of
 from stupid_code.graph.workspace import workspace_of
 
 GLOBAL_SKILLS_LABEL = "全局"
@@ -66,7 +67,7 @@ def skill_sources() -> tuple[tuple[str, str], ...]:
     return (*GLOBAL_SKILL_SOURCES, (PROJECT_SKILLS_SOURCE, PROJECT_SKILLS_LABEL))
 
 
-def selected_skills(runtime: Any) -> list[str]:
+def selected_skills(runtime: Runtime[RunContext]) -> list[str]:
     """本次 run 勾选了哪些 skill（`context.skills`）。
 
     去重、去掉空串、保持前端给的顺序。名字对不上已加载的 skill 时，框架
@@ -151,7 +152,7 @@ class WorkspaceSkillsState(SkillsState):
     同样的全文，几轮下来上下文就爆了。"""
 
 
-class WorkspaceSkillsMiddleware(SkillsMiddleware):
+class WorkspaceSkillsMiddleware(SkillsMiddleware[RunContext, Any]):
     """按运行期工作空间发现 skill，并把用户勾选的钉进上下文。
 
     框架那份的三件事在这里被改掉了：
@@ -198,7 +199,7 @@ class WorkspaceSkillsMiddleware(SkillsMiddleware):
     def before_agent(
         self,
         state: Any,
-        runtime: Any,
+        runtime: Runtime[RunContext],
         config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """同步路径：读 skill（换工作空间或换选择就重读），并钉住勾选的。"""
@@ -209,7 +210,7 @@ class WorkspaceSkillsMiddleware(SkillsMiddleware):
     async def abefore_agent(
         self,
         state: Any,
-        runtime: Any,
+        runtime: Runtime[RunContext],
         config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """异步路径：同上；框架自己的目录扫描走 backend 的异步接口。"""
@@ -220,7 +221,7 @@ class WorkspaceSkillsMiddleware(SkillsMiddleware):
     def _prepare_before(
         self,
         state: Any,
-        runtime: Any,
+        runtime: Runtime[RunContext],
     ) -> tuple[Any, str, list[str]]:
         """算出本轮工作空间和勾选，并在需要时摘掉旧 skill 列表。"""
         workspace = str(workspace_of(runtime))

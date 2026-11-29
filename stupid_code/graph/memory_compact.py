@@ -56,6 +56,7 @@ from __future__ import annotations
 import logging
 import re
 import shutil
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -71,6 +72,7 @@ from langchain.agents.middleware.types import (
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
+from langgraph.runtime import Runtime
 
 from stupid_code.graph.model_switch import resolve_runtime_model
 from stupid_code.graph.paths import (
@@ -79,6 +81,7 @@ from stupid_code.graph.paths import (
     user_memory_dir,
     user_memory_path,
 )
+from stupid_code.graph.run_context import RunContext
 
 logger = logging.getLogger(__name__)
 
@@ -414,7 +417,7 @@ class MemoryCompactionState(AgentState):
     memory_compaction: NotRequired[Annotated[dict[str, Any], PrivateStateAttr]]
 
 
-class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
+class MemoryCompactionMiddleware(AgentMiddleware[MemoryCompactionState, RunContext, Any]):
     """`/compact-memory`：把用户级长期记忆里较早的条目折叠成摘要。
 
     **只在最近一条用户消息是 `/compact-memory` 时介入**。普通消息这个中间件
@@ -449,13 +452,21 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
 
     # ---------------------------------------------------------- 准备
 
-    def before_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    def before_agent(
+        self,
+        state: MemoryCompactionState,
+        runtime: Runtime[RunContext],
+    ) -> dict[str, Any] | None:
         """同步路径：认出 `/compact-memory` → 算折叠结果 → 写进状态。"""
         if not is_compact_memory_request(_messages_of(state)):
             return None
         return {COMPACTION_STATE_KEY: self._prepare(_read(self._backend), runtime)}
 
-    async def abefore_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    async def abefore_agent(
+        self,
+        state: MemoryCompactionState,
+        runtime: Runtime[RunContext],
+    ) -> dict[str, Any] | None:
         """异步路径：同上（读文件走 backend 的异步实现，不在事件循环里碰 FS）。"""
         if not is_compact_memory_request(_messages_of(state)):
             return None
@@ -466,16 +477,16 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def wrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Any,
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
         """同步路径：按折叠状态调整提示词和工具表。"""
         return handler(self._adjust(request))
 
     async def awrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Any,
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
         """异步路径：同上。"""
         return await handler(self._adjust(request))
@@ -488,7 +499,7 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
 
     # ---------------------------------------------------------- 内部
 
-    def _adjust(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+    def _adjust(self, request: ModelRequest[RunContext]) -> ModelRequest[RunContext]:
         """按折叠状态改这次请求：追加说明，调整工具表。
 
         **工具只在用户触发时才对模型可见**：没发 `/compact-memory` 就把
@@ -507,7 +518,7 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
             tools=_without_compact_tool(request.tools),
         )
 
-    def _prepare(self, content: str, runtime: Any) -> dict[str, Any]:
+    def _prepare(self, content: str, runtime: Runtime[RunContext]) -> dict[str, Any]:
         """同步算折叠结果。"""
         plan = self._plan(content)
         if plan is None:
@@ -515,7 +526,7 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
         summaries = self._summaries(plan, runtime)
         return _ready(content, plan, summaries)
 
-    async def _aprepare(self, content: str, runtime: Any) -> dict[str, Any]:
+    async def _aprepare(self, content: str, runtime: Runtime[RunContext]) -> dict[str, Any]:
         """异步算折叠结果。"""
         plan = self._plan(content)
         if plan is None:
@@ -534,7 +545,7 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
             return None
         return plan
 
-    def _summaries(self, plan: _FoldPlan, runtime: Any) -> dict[int, list[str]]:
+    def _summaries(self, plan: _FoldPlan, runtime: Runtime[RunContext]) -> dict[int, list[str]]:
         """同步摘要：按节来，某节失败不影响别的节。"""
         out: dict[int, list[str]] = {}
         for index, (_heading, _kept, compacted) in enumerate(plan.sections):
@@ -547,7 +558,7 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
                 out[index] = []
         return out
 
-    async def _asummaries(self, plan: _FoldPlan, runtime: Any) -> dict[int, list[str]]:
+    async def _asummaries(self, plan: _FoldPlan, runtime: Runtime[RunContext]) -> dict[int, list[str]]:
         """异步摘要：同上。"""
         out: dict[int, list[str]] = {}
         for index, (_heading, _kept, compacted) in enumerate(plan.sections):
@@ -560,14 +571,14 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
                 out[index] = []
         return out
 
-    def _invoke(self, entries: list[str], runtime: Any) -> str:
+    def _invoke(self, entries: list[str], runtime: Runtime[RunContext]) -> str:
         """同步调模型写摘要。"""
         model = self._model(runtime)
         kwargs = _invoke_kwargs(model)
         prompt = _SUMMARY_PROMPT.format(entries="\n".join(entries))
         return model.invoke(prompt, **kwargs).text.strip()
 
-    async def _ainvoke(self, entries: list[str], runtime: Any) -> str:
+    async def _ainvoke(self, entries: list[str], runtime: Runtime[RunContext]) -> str:
         """异步调模型写摘要。"""
         model = self._model(runtime)
         kwargs = _invoke_kwargs(model)
@@ -575,7 +586,7 @@ class MemoryCompactionMiddleware(AgentMiddleware[Any, Any, Any]):
         response = await model.ainvoke(prompt, **kwargs)
         return response.text.strip()
 
-    def _model(self, runtime: Any) -> Any:
+    def _model(self, runtime: Runtime[RunContext]) -> Any:
         """摘要用的模型：当前对话选中的那个。
 
         跟主 agent 用同一个模型——用户切了供应商，摘要就该跟着切。

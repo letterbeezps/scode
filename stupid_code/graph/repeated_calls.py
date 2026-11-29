@@ -13,11 +13,15 @@ HITL 拒绝和本中间件自己的拦截消息不计入。
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
-from langchain.agents.middleware.types import AgentMiddleware
+from langchain.agents.middleware.types import AgentMiddleware, AgentState
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.types import Command
+
+from stupid_code.graph.run_context import RunContext
 
 DEFAULT_THRESHOLD = 3
 """连续失败几次就拦。
@@ -169,7 +173,7 @@ def _messages_of(state: Any) -> list[Any]:
     return list(messages) if isinstance(messages, list) else []
 
 
-class RepeatedCallMiddleware(AgentMiddleware[Any, Any, Any]):
+class RepeatedCallMiddleware(AgentMiddleware[AgentState[Any], RunContext, Any]):
     """同一个 tool 用同一组参数反复失败时，不再执行。
 
     拦下时返回一条 `status="error"` 的 ToolMessage，内容明确告诉模型
@@ -193,12 +197,20 @@ class RepeatedCallMiddleware(AgentMiddleware[Any, Any, Any]):
             raise ValueError(f"threshold 必须 ≥ 2，收到 {threshold}")
         self.threshold = threshold
 
-    def wrap_tool_call(self, request: ToolCallRequest, handler: Any) -> Any:
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
         """同步路径。"""
         blocked = self._blocked_message_or_none(request)
         return blocked if blocked is not None else handler(request)
 
-    async def awrap_tool_call(self, request: ToolCallRequest, handler: Any) -> Any:
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
         """异步路径：同上（项目走的就是这条路）。"""
         blocked = self._blocked_message_or_none(request)
         return blocked if blocked is not None else await handler(request)

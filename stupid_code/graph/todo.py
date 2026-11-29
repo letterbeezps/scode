@@ -36,13 +36,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from langchain.agents.middleware import TodoListMiddleware
 from langchain.tools.tool_node import ToolCallRequest
+from langchain_core.messages import ToolMessage
+from langgraph.types import Command
 
+from stupid_code.graph.run_context import RunContext
 from stupid_code.graph.workspace import current_workspace
 
 logger = logging.getLogger(__name__)
@@ -100,7 +104,7 @@ def build_todo_middleware() -> TodoListMiddleware:
     return TodoFileMirrorMiddleware(system_prompt=TODO_SYSTEM_PROMPT)
 
 
-class TodoFileMirrorMiddleware(TodoListMiddleware):
+class TodoFileMirrorMiddleware(TodoListMiddleware[Any, RunContext]):
     """在框架那份清单中间件之上加一件事：把清单同步落一份到工作空间。
 
     清单的权威副本在图状态里（跟会话一起进 checkpoint）。这个中间件在
@@ -126,8 +130,8 @@ class TodoFileMirrorMiddleware(TodoListMiddleware):
     def wrap_tool_call(
         self,
         request: ToolCallRequest,
-        handler: Any,
-    ) -> Any:
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
         """同步路径：跑完 write_todos 之后把清单镜像到文件。"""
         result = handler(request)
         self._mirror(request, result)
@@ -136,14 +140,14 @@ class TodoFileMirrorMiddleware(TodoListMiddleware):
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
-        handler: Any,
-    ) -> Any:
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
         """异步路径：同上（文件操作丢线程里，见类 docstring）。"""
         result = await handler(request)
         await asyncio.to_thread(self._mirror, request, result)
         return result
 
-    def _mirror(self, request: ToolCallRequest, result: Any) -> None:
+    def _mirror(self, request: ToolCallRequest, result: ToolMessage | Command[Any]) -> None:
         """把这次 write_todos 产生的清单写到工作空间文件里。"""
         if request.tool_call.get("name") != WRITE_TODOS_TOOL_NAME:
             return

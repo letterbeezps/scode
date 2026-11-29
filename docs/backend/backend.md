@@ -2275,7 +2275,7 @@ During task with name 'WorkspaceMiddleware.before_agent'
 
 | 位置 | 内容 |
 |---|---|
-| `graph/run_context.py` | `RunContext`（dataclass）+ `run_context_of(runtime)`（兼容主 agent 的实例和 fork 子 agent 的 dict） |
+| `graph/run_context.py` | `RunContext`（dataclass）+ `run_context_of(runtime)`（归一 context；子 agent 拿到的也是同一个实例，dict 分支只是兜底） |
 | `graph/agent.py` | `create_deep_agent(..., context_schema=RunContext)` |
 | `web/src/api/run.ts` | 普通运行 / HITL 恢复两处 payload 走 `context` |
 | `graph/workspace.py` | 工作空间从 `runtime.context` 读；校验、缓存兜底都不依赖 `config` 参数 |
@@ -2349,8 +2349,11 @@ During task with name 'WorkspaceMiddleware.before_agent'
 - **平台会镜像 context → configurable**：run 创建时 `configurable = context.copy()`
   （`models/run.py`）。旧读取路径能继续工作，但这是内部兼容逻辑；新代码优先
   `runtime.context`。
-- **fork 子 agent 的图没有 context_schema**：`runtime.context` 可能是普通 dict，
-  所以 `run_context_of()` 同时兼容 `RunContext` 和 dict，拿不到就用全默认值。
+- **子 agent 里的 `runtime.context` 是父 agent 的同一个实例**：子图自己没有
+  `context_schema`，但 langgraph 会把父 runtime 合并进来
+  （`Runtime.merge` 里 `other.context or self.context`，子图自己没值就回落到
+  父的）——实测 isolated 和 fork 两种子 agent 都拿到同一个 `RunContext` 实例。
+  `run_context_of()` 的 dict 分支是兜底，不是常态。
 - **恢复不经过 `before_agent`**：`WorkspaceMiddleware.wrap_model_call` /
   `awrap_model_call` 仍要从 `request.runtime` 读 context，补一次缓存兜底。
 

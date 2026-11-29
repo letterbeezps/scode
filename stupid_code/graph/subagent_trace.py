@@ -40,12 +40,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, NotRequired, TypedDict
 
 from langchain.agents.middleware.types import AgentMiddleware, AgentState
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langgraph.runtime import Runtime
 from langgraph.types import Command
+
+from stupid_code.graph.run_context import RunContext
 
 SUBAGENT_SESSIONS_STATE_KEY = "scode_subagent_sessions"
 """图状态里存子 agent 会话的 key。
@@ -98,7 +102,7 @@ class SubagentSessionState(AgentState):
     scode_subagent_sessions: NotRequired[Annotated[dict[str, Any], _merge_sessions]]
 
 
-class SubagentTranscriptMiddleware(AgentMiddleware[Any, Any, Any]):
+class SubagentTranscriptMiddleware(AgentMiddleware[SubagentSessionState, RunContext, Any]):
     """子 agent 侧：跑完后把自己的消息历史写进状态。
 
     挂在每个子 agent 的规格里（见 `graph/subagent_policy.py`）。
@@ -117,7 +121,11 @@ class SubagentTranscriptMiddleware(AgentMiddleware[Any, Any, Any]):
         super().__init__()
         self._agent_name = agent_name
 
-    def after_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    def after_agent(
+        self,
+        state: SubagentSessionState,
+        runtime: Runtime[RunContext],
+    ) -> dict[str, Any] | None:
         """整轮跑完：把消息历史打包写进状态通道（临时键）。"""
         messages = list(state.get("messages", []) or [])
 
@@ -133,12 +141,16 @@ class SubagentTranscriptMiddleware(AgentMiddleware[Any, Any, Any]):
         # 由 SubagentSessionBinder 在 task 返回后补上。
         return {SUBAGENT_SESSIONS_STATE_KEY: {PENDING_KEY: session}}
 
-    async def aafter_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    async def aafter_agent(
+        self,
+        state: SubagentSessionState,
+        runtime: Runtime[RunContext],
+    ) -> dict[str, Any] | None:
         """异步路径：同上（纯内存操作，没有 FS 调用）。"""
         return self.after_agent(state, runtime)
 
 
-class SubagentSessionBinder(AgentMiddleware[Any, Any, Any]):
+class SubagentSessionBinder(AgentMiddleware[SubagentSessionState, RunContext, Any]):
     """父图侧：把子 agent 的 transcript 跟父图的工具调用对上号。
 
     挂在**主 agent** 的中间件栈里。task 工具跑完后，它返回的
@@ -155,16 +167,24 @@ class SubagentSessionBinder(AgentMiddleware[Any, Any, Any]):
     def wrap_tool_call(
         self,
         request: ToolCallRequest,
-        handler: Any,
-    ) -> Any:
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
         """同步路径：跑完 task 后重新编组。"""
         return self._rebind(request, handler(request))
 
-    async def awrap_tool_call(self, request: ToolCallRequest, handler: Any) -> Any:
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
         """异步路径：同上。"""
         return self._rebind(request, await handler(request))
 
-    def _rebind(self, request: ToolCallRequest, result: Any) -> Any:
+    def _rebind(
+        self,
+        request: ToolCallRequest,
+        result: ToolMessage | Command[Any],
+    ) -> ToolMessage | Command[Any]:
         """把 `Command.update` 里的临时键换成父图的工具调用 id。
 
         不是 task 调用就原样返回——别的工具（execute、write_file……）

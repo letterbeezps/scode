@@ -49,8 +49,15 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, ModelResponse
+from langchain.agents.middleware.types import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+)
 from langchain_core.messages import AIMessage
+
+from stupid_code.graph.run_context import RunContext
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +93,7 @@ def _truncated_message(response: ModelResponse[Any]) -> AIMessage | None:
     return None
 
 
-def _current_limit(request: ModelRequest[Any]) -> int | None:
+def _current_limit(request: ModelRequest[RunContext]) -> int | None:
     """这次请求的输出上限是多少。
 
     `model_settings` 里显式写的优先（那是对本次调用的覆盖），
@@ -102,7 +109,7 @@ def _current_limit(request: ModelRequest[Any]) -> int | None:
     return None
 
 
-class TruncatedTurnMiddleware(AgentMiddleware[Any, Any, Any]):
+class TruncatedTurnMiddleware(AgentMiddleware[AgentState[Any], RunContext, Any]):
     """回合被输出上限截断时，续跑一次。
 
     挂在 middleware 列表的**最里层**：续跑时只需要重新发一次模型请求，
@@ -134,10 +141,10 @@ class TruncatedTurnMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def _next_request(
         self,
-        request: ModelRequest[Any],
+        request: ModelRequest[RunContext],
         limit: int,
         truncated: AIMessage | None,
-    ) -> ModelRequest[Any]:
+    ) -> ModelRequest[RunContext]:
         """造出续跑用的请求：额度放大，必要时把被截断的回合塞回上下文。
 
         **带工具调用就不塞**：assistant 回合里的 tool_use 后面缺 tool_result，
@@ -162,8 +169,8 @@ class TruncatedTurnMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def wrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
         """同步路径：截断了就续跑。"""
         response = handler(request)
@@ -197,8 +204,8 @@ class TruncatedTurnMiddleware(AgentMiddleware[Any, Any, Any]):
 
     async def awrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
         """异步路径：截断了就续跑。"""
         response = await handler(request)

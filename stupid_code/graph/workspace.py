@@ -19,12 +19,18 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, ModelResponse
+from langchain.agents.middleware.types import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+)
 from langchain_core.messages import SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.config import get_config
+from langgraph.runtime import Runtime
 
-from stupid_code.graph.run_context import run_context_of
+from stupid_code.graph.run_context import RunContext, run_context_of
 
 WORKSPACE_KEY = "workspace"
 """平台镜像进 `configurable` 的 key；工具热路径从那里读工作空间。"""
@@ -184,7 +190,7 @@ def workspace_from_configurable(configurable: Any) -> str | None:
     return None
 
 
-def raw_workspace_of(runtime: Any) -> str | None:
+def raw_workspace_of(runtime: Runtime[RunContext]) -> str | None:
     """`context.workspace` 的原始值；空串/非字符串表示前端没选。"""
     raw = run_context_of(runtime).workspace
     if isinstance(raw, str) and raw.strip():
@@ -192,7 +198,7 @@ def raw_workspace_of(runtime: Any) -> str | None:
     return None
 
 
-def workspace_of(runtime: Any) -> Path:
+def workspace_of(runtime: Runtime[RunContext]) -> Path:
     """从一次 run 的 context 里解析工作空间。
 
     前端选了就用它（校验不通过就抛 WorkspaceError，不静默改道）；
@@ -278,7 +284,7 @@ def _refresh_workspace(raw: str) -> Path:
     return root.resolved
 
 
-def _validate_workspace(runtime: Any) -> Path:
+def _validate_workspace(runtime: Runtime[RunContext]) -> Path:
     """开跑前校验工作空间（同步版）。**每轮都真的读文件系统。**
 
     前端没选就没什么好校验的，直接用默认工作空间。
@@ -289,7 +295,7 @@ def _validate_workspace(runtime: Any) -> Path:
     return _refresh_workspace(raw)
 
 
-async def _avalidate_workspace(runtime: Any) -> Path:
+async def _avalidate_workspace(runtime: Runtime[RunContext]) -> Path:
     """开跑前校验工作空间（异步版：文件系统操作走线程）。"""
     raw = raw_workspace_of(runtime)
     if raw is None:
@@ -297,7 +303,7 @@ async def _avalidate_workspace(runtime: Any) -> Path:
     return await asyncio.to_thread(_refresh_workspace, raw)
 
 
-def ensure_workspace_cached(runtime: Any) -> None:
+def ensure_workspace_cached(runtime: Runtime[RunContext]) -> None:
     """缓存未命中时解析一次；命中时什么都不做。
 
     正常运行的缓存由 `before_agent` 每轮刷新，这条兜底是给 **HITL 恢复**
@@ -311,7 +317,7 @@ def ensure_workspace_cached(runtime: Any) -> None:
     _refresh_workspace(raw)
 
 
-class WorkspaceMiddleware(AgentMiddleware[Any, Any, Any]):
+class WorkspaceMiddleware(AgentMiddleware[AgentState[Any], RunContext, Any]):
     """把「这一轮的工作空间」钉死，并告诉模型它在哪。
 
     两件事：
@@ -340,8 +346,8 @@ class WorkspaceMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def before_agent(
         self,
-        state: Any,
-        runtime: Any,
+        state: AgentState[Any],
+        runtime: Runtime[RunContext],
         config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """开跑前校验工作空间。不合法就抛 WorkspaceError（面向用户）。"""
@@ -350,8 +356,8 @@ class WorkspaceMiddleware(AgentMiddleware[Any, Any, Any]):
 
     async def abefore_agent(
         self,
-        state: Any,
-        runtime: Any,
+        state: AgentState[Any],
+        runtime: Runtime[RunContext],
         config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """异步路径：校验丢线程里（blockbuster 会拦事件循环里的同步 FS 调用）。"""
@@ -360,8 +366,8 @@ class WorkspaceMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def wrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
         """同步路径：补齐缓存，把工作空间写进系统提示词再交给 handler。"""
         ensure_workspace_cached(request.runtime)
@@ -369,8 +375,8 @@ class WorkspaceMiddleware(AgentMiddleware[Any, Any, Any]):
 
     async def awrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
         """异步路径：缓存未命中时在线程里解析，再注入提示词。"""
         raw = raw_workspace_of(request.runtime)
@@ -378,7 +384,7 @@ class WorkspaceMiddleware(AgentMiddleware[Any, Any, Any]):
             await asyncio.to_thread(_refresh_workspace, raw)
         return await handler(self._with_workspace(request))
 
-    def _with_workspace(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+    def _with_workspace(self, request: ModelRequest[RunContext]) -> ModelRequest[RunContext]:
         """在系统提示词后面追加一段工作空间说明。"""
         try:
             workspace = workspace_of(request.runtime)

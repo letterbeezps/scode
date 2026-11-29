@@ -24,6 +24,7 @@ from deepagents.backends.filesystem import FilesystemBackend
 from deepagents.middleware.memory import MemoryMiddleware, MemoryState
 from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.runnables import RunnableConfig
+from langgraph.runtime import Runtime
 
 from stupid_code.graph.backend import WorkspaceFilesBackend
 from stupid_code.graph.paths import (
@@ -34,6 +35,7 @@ from stupid_code.graph.paths import (
     USER_MEMORY_SOURCE,
     user_memory_dir,
 )
+from stupid_code.graph.run_context import RunContext
 from stupid_code.graph.workspace import default_workspace, workspace_of
 
 # 两条来源的虚拟路径。定义在 paths.py（路径落点的单一事实源），
@@ -163,7 +165,7 @@ class WorkspaceMemoryState(MemoryState):
     memory_workspace: NotRequired[Annotated[str, PrivateStateAttr]]
 
 
-class WorkspaceMemoryMiddleware(MemoryMiddleware):
+class WorkspaceMemoryMiddleware(MemoryMiddleware[RunContext, Any]):
     """读用户级 + 项目级两份长期记忆，并在换工作空间时重读。
 
     框架的 MemoryMiddleware 读到「文件不存在」就当没记忆（跳过）。记忆文件
@@ -188,7 +190,7 @@ class WorkspaceMemoryMiddleware(MemoryMiddleware):
     def before_agent(
         self,
         state: Any,
-        runtime: Any,
+        runtime: Runtime[RunContext],
         config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """同步路径：让框架读记忆（换了工作空间就重读），并截断超长内容。"""
@@ -199,7 +201,7 @@ class WorkspaceMemoryMiddleware(MemoryMiddleware):
     async def abefore_agent(
         self,
         state: Any,
-        runtime: Any,
+        runtime: Runtime[RunContext],
         config: RunnableConfig,
     ) -> dict[str, Any] | None:
         """异步路径：同上；框架自己的文件读取走线程。"""
@@ -207,7 +209,7 @@ class WorkspaceMemoryMiddleware(MemoryMiddleware):
         update = await super().abefore_agent(prepared, runtime, config)
         return self._with_workspace_marker(self._truncate(update), workspace)
 
-    def _prepare_load(self, state: Any, runtime: Any) -> tuple[Any, Path]:
+    def _prepare_load(self, state: Any, runtime: Runtime[RunContext]) -> tuple[Any, Path]:
         """算出本轮工作空间，并在换目录时摘掉旧记忆。"""
         workspace = workspace_of(runtime)
         return self._state_for_load(state, str(workspace)), workspace

@@ -69,18 +69,23 @@ deepagents 的 `_tools` 只来自 `tools=` 参数，所以 **isolated 子 agent*
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 
 from langchain.agents.middleware.types import (
     AgentMiddleware,
+    AgentState,
     ModelRequest,
     ModelResponse,
 )
 from langchain.tools import InjectedToolCallId
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
+
+from stupid_code.graph.run_context import RunContext
 
 ASK_USER_TOOL_NAME = "ask_user"
 """工具名。模型用它提问，后端按它认出「这一轮要问用户」。"""
@@ -332,7 +337,7 @@ def ask_user(
     )
 
 
-class AskUserMiddleware(AgentMiddleware[Any, Any, Any]):
+class AskUserMiddleware(AgentMiddleware[AgentState[Any], RunContext, Any]):
     """给 agent 一个「问用户」的能力。
 
     挂在 `after_model` 上：模型这一轮调了 `ask_user`，图就在这里挂起，
@@ -351,15 +356,23 @@ class AskUserMiddleware(AgentMiddleware[Any, Any, Any]):
     的 `_tools` 里没有它，**子 agent 不会继承**——问用户是主 agent 的活。
     """
 
-    def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    def after_model(
+        self,
+        state: AgentState[Any],
+        runtime: Runtime[RunContext],
+    ) -> dict[str, Any] | None:
         """同步路径：认出这一轮的 `ask_user` 调用，挂起等用户回答。"""
         return self._handle(state)
 
-    async def aafter_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+    async def aafter_model(
+        self,
+        state: AgentState[Any],
+        runtime: Runtime[RunContext],
+    ) -> dict[str, Any] | None:
         """异步路径：同上（这里不碰文件系统，没有 blockbuster 风险）。"""
         return self._handle(state)
 
-    def _handle(self, state: Any) -> dict[str, Any] | None:
+    def _handle(self, state: AgentState[Any]) -> dict[str, Any] | None:
         """挂起 → 收答案 → 把答案写回消息历史。
 
         没有 `ask_user` 调用就返回 None（这一轮跟本中间件无关）。
@@ -429,21 +442,21 @@ class AskUserMiddleware(AgentMiddleware[Any, Any, Any]):
 
     def wrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Any,
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
         """同步路径：往系统提示词里追加「什么时候该问用户」的说明。"""
         return handler(request.override(system_message=self._with_prompt(request)))
 
     async def awrap_model_call(
         self,
-        request: ModelRequest[Any],
-        handler: Any,
+        request: ModelRequest[RunContext],
+        handler: Callable[[ModelRequest[RunContext]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
         """异步路径：同上。"""
         return await handler(request.override(system_message=self._with_prompt(request)))
 
-    def _with_prompt(self, request: ModelRequest[Any]) -> SystemMessage:
+    def _with_prompt(self, request: ModelRequest[RunContext]) -> SystemMessage:
         """在系统提示词末尾追加提问说明。"""
         blocks = list(request.system_message.content_blocks) if request.system_message else []
         text = _ASK_USER_PROMPT
