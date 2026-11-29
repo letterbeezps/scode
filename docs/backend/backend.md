@@ -1264,6 +1264,64 @@ deepagents 按中间件的 `.name` 合并：**名字撞上已有槽位就原地�
 摘要器读出来拼上去。用 contextvar 而不是实例属性：同一个中间件实例被所有会话
 并发使用，实例属性会串（A 会话的清单漏进 B 会话的摘要）。
 
+**关键发现五：摘要正文会流进 `messages` 档，前端把它当成了模型发言**
+
+平台的 `messages` 档推的是**图里每一次模型调用**的输出，不只主 agent 那次。
+摘要是在中间件里调的模型，同样在图里——于是摘要正文被推成 `messages/partial`，
+前端归一化层把它当成 assistant 的正文流出去。
+
+用户看到的现象是：发一条 `/compaction`，屏幕上冒出来一整段
+「## SESSION INTENT / ## SUMMARY / ## ARTIFACTS / ## NEXT STEPS」格式的摘要。
+
+**它还顺带吃掉了真正的回复**：平台的 `messages` 档给的是**累计快照**，前端靠
+「新文本要以旧文本为前缀」算增量。摘要文本占了先，模型真正的回复接不上，
+增量判定失败 → **那句「已压缩上下文」根本不会显示**。
+
+框架给的开关是 `langgraph.constants.TAG_NOSTREAM`（值就是 `"nostream"`）：
+带这个标签的模型调用不进 `messages` 档（见 `langgraph/pregel/_messages.py` 的
+`on_chat_model_start`）。摘要那次调用打上这个标签就干净了。
+
+实测（同一份代码，只改这一处）：`/compaction` 的 SSE 事件数从 39 降到 21，
+摘要正文不再出现，模型回复「好的，已压缩对话历史。」正常流出来。
+
+**关键发现六：摘要长得像用户在说话，模型就当用户在说话**
+
+框架把摘要写成一条 `HumanMessage`，内容是英文模板
+`You are in the middle of a conversation that has been summarized...`。
+它以「用户发言」的形态进模型上下文，模型就当成用户刚说的话去回应。
+
+覆盖 `_build_new_messages_with_path` 换成中文并标注
+「[系统插入 · 历史对话摘要]」——**摘要正文一字不改**（它仍是模型后续唯一的
+上下文来源，压缩后用户问「我们之前聊了什么」，模型要能引用它），只改外壳。
+
+**关键发现七：框架那个压缩事件是私有的，前端读不到**
+
+框架把压缩事件写进 `_summarization_event`，那是 `PrivateStateAttr`
+（`OmitFromSchema(input=True, output=True)`）——被排除在图的**输出 schema** 之外。
+后果：
+
+- `updates` 流里**没有**这个键（实测：整条流的原文里搜不到 `_summarization_event`）
+- `/threads/{id}/state` 的原始 `values` 里**有**（读的是 checkpoint，不是输出 schema）
+
+所以只靠它，前端没法在运行中知道「压缩发生了」——只能刷新后从 state 里翻。
+
+本项目另开一个**公开**通道 `scode_compaction`（`graph/compaction.py` 的
+`COMPACTION_STATE_KEY`），内容 `{"cutoff_index", "file_path"}`，**不带摘要正文**。
+它跟 `scode_subagent_sessions` 是同一套路：普通字段，不是私有字段。
+
+写在哪：中间件把自己的 `Command.update` 就地补一个键（`ExtendedModelResponse`
+不是 frozen dataclass，`Command.update` 也是普通 dict）。同一个 update 一起写进
+图状态，不用额外的节点。**两条入口都补**：中间件路径（`/compaction` 与阈值自动
+压缩）和 `compact_conversation` 工具路径。
+
+实测：`updates` 流的 model 节点上带着
+`"scode_compaction":{"cutoff_index":3,"file_path":"/.scode/conversation_history/session_….md"}`，
+`/threads/{id}/state` 的 `values.scode_compaction` 里也有同一份。
+
+**cutoff_index 是「被压缩掉多少条」**：它是 `state["messages"]` 里的绝对下标，
+`[0, cutoff_index)` 这些消息被摘要换掉了。多次压缩时是**累计**的
+（框架的 `_compute_state_cutoff` 把上一次的 cutoff 加起来）。
+
 **前端**
 
 - `web/src/lib/commands.ts`：命令表。加新命令不用改接口——命令就是一条普通消息，
@@ -1273,7 +1331,18 @@ deepagents 按中间件的 `.name` 合并：**名字撞上已有槽位就原地�
 - `web/src/components/chat/UserMessage.tsx`：命令渲染成「命令气泡」，
   `/compaction` 显示成一句普通聊天看着像在说胡话
 - 系统提示词里加了一段，告诉模型收到 `/compaction` 时简短确认就行，
-  不要复述摘要、也不要接着上次的活往下做
+  不要复述摘要、也不要接着上次的活往下做。**「别复述」只管发 `/compaction`
+  的那一轮**——之后正常轮次该引用摘要就引用
+- `web/src/api/events.ts`：从 `updates` 流里认出 `scode_compaction`，产出
+  `compaction` 事件（`{cutoffIndex, filePath}`）
+- `web/src/api/thread.ts`：`loadThreadSnapshot` 从 `values.scode_compaction` 读出
+  同一份信息，刷新页面后提示还在
+- `web/src/store/conversationStore.ts`：`compacting` 状态（发命令时置 true，
+  收到压缩事件或运行结束时清掉）+ 按会话存的 `compactions`
+- `web/src/components/chat/CompactionNotice.tsx`：「已压缩 N 条消息，原文在 …」
+  这条提示。**摘要本身不显示**——它不在 `values.messages` 里，渲染路径上从没有它
+- `web/src/components/chat/MessageList.tsx`：压缩期间显示「正在压缩对话历史…」
+  而不是「正在思考…」（摘要是在后端生成的，那一轮收不到任何 token）
 
 **关键取舍**
 
@@ -1346,6 +1415,27 @@ deepagents 按中间件的 `.name` 合并：**名字撞上已有槽位就原地�
 - **直接看摘要消息的原文**：`GET /threads/{id}/state` 的
   `values._summarization_event.summary_message.content` 里能看到我们拼的那节
   （`## 当前任务清单` + 每行 `- [状态] 内容`），落在 `<summary>` 标签内
+- **摘要正文会流进 `messages` 档**（实测）：`/compaction` 的 SSE 里，
+  摘要模型的输出是一串 `messages/partial`，内容就是
+  「## SESSION INTENT / ## SUMMARY / ## ARTIFACTS / ## NEXT STEPS」。
+  前端把它当 assistant 正文显示——这就是「页面显示总结后的消息」的来源。
+  摘要那次调用打上 `TAG_NOSTREAM` 之后不再出现
+- **`TAG_NOSTREAM` 的位置**：`langgraph/constants.py` 里值是 `"nostream"`；
+  判定在 `langgraph/pregel/_messages.py` 的 `on_chat_model_start`
+  （`metadata and (not tags or TAG_NOSTREAM not in tags)`）
+- **打标签要保留原有 tags**：`ensure_config` 是**整体替换** `tags`（不是追加），
+  直接传 `{"tags": ["nostream"]}` 会把节点标签弄丢。做法是取当前 config 的 tags
+  再加一个（`langgraph.config.get_config()`）
+- **`_summarization_event` 不在 `updates` 流里**（实测）：整条 SSE 原文搜不到这个键。
+  它是 `PrivateStateAttr`，被排除在图的输出 schema 之外
+- **`scode_compaction` 在 `updates` 流和 `/state` 里都有**（实测）：前者是 model
+  节点更新里的一个平级键，后者是 `values.scode_compaction`
+- **`cutoff_index` 是被压缩掉的条数**（实测）：8 条消息的线程压完是 3，
+  141 条的线程是 132；压缩后 `state["messages"]` 里的原始消息**一条没删**
+- **端到端跑通**（真实后端 + 真实模型 MiniMax-M3，隔离工作空间 `/tmp`）：
+  `POST /threads/{id}/state` 灌 8 条消息 → 发 `/compaction` →
+  SSE 里有 `scode_compaction`、没有摘要正文、模型回复正常 →
+  `GET /threads/{id}/state` 的 `values.scode_compaction` 一致
 
 ### 3.12 Docker 运行（后端 + 前端）
 

@@ -121,7 +121,12 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
     同步函数**；④ **压缩时把当前任务清单拼进摘要**——`write_todos` 的工具返回是**一条消息**，第一次压缩后就被折进摘要，
     模型再也看不见清单（框架往系统提示词里加的只是静态用法说明，不含清单内容）；清单从图状态 `state["todos"]` 取
     （**压缩不碰它**），经 **contextvar** 传给摘要器——同一实例被所有会话并发用，实例属性会串；**别从消息里解析清单**
-    （那条消息只在第一次压缩前存在，长任务会压缩好几次）。*→ §3.11*
+    （那条消息只在第一次压缩前存在，长任务会压缩好几次）；⑤ **摘要那次模型调用要打 `TAG_NOSTREAM`**
+    （`langgraph.constants`，值 `"nostream"`）——平台的 `messages` 档推的是**图里每一次模型调用**的输出，摘要正文会被
+    当成 assistant 发言显示出来，**还顺带吃掉模型真正的回复**（累计快照的增量判定接不上）；
+    打标签时**要保留原有 tags**（`ensure_config` 是整体替换不是追加）；⑥ **框架那个 `_summarization_event` 是私有的**
+    （`OmitFromSchema`），`updates` 流里读不到——前端要实时知道压缩过，得自己开一个**公开**通道
+    （`scode_compaction`，跟 `scode_subagent_sessions` 一个套路）。*→ §3.11*
 
 15. **容器里跑有三个坑**：① **`/app`（后端代码）和 `/workspace`（agent 工作空间）必须分开**，合并会让容器直接
     `ModuleNotFoundError`；② **必须 editable 安装**；③ `web/nginx.conf` 里 **`set` 必须写在 `rewrite` 前面**，SSE 那段必须
