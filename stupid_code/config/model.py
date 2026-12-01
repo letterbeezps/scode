@@ -33,6 +33,11 @@ thinking 内容块，前端渲染成「思考过程」。只有 anthropic 协议
 请求 body（走模型客户端的 extra_body 选项）。用来开供应商特有开关，
 比如 MiniMax 的 interleaved_thinking。
 
+**上下文窗口**写在 [models.context] 段，按 "供应商名:模型名" 配（单位 token）。
+它被注入模型的 `profile["max_input_tokens"]`，从此 profile 是窗口的唯一
+真相源——压缩阈值、工具结果清除都读它（见 `graph/context_budget.py`）。
+不配就用保守缺省 200,000（乘 0.85 正好是旧的固定压缩阈值，行为不变）。
+
 **运行期切换模型**（见 graph/model_switch.py）也会调 build_model_by_spec()：
 那条路径每次调用都重新读本文件，所以新增模型、改 base_url、改 api_key、
 改思考预算都不用重启后端就能生效。构建结果按连接信息缓存，键里带 api_key，
@@ -55,10 +60,10 @@ SUPPORTED_PROTOCOLS = ("anthropic", "openai")
 _CONF_DIR = Path(__file__).resolve().parents[2] / "conf"
 _CONFIG_FILENAME = "config.toml"
 
-_MODEL_CACHE: dict[tuple[str, str, str | None, str, int, str], BaseChatModel] = {}
-"""已构建的模型实例。键是 (protocol, model_id, base_url, api_key, thinking_budget, extra_body)。
+_MODEL_CACHE: dict[tuple[str, str, str | None, str, int, int, str], BaseChatModel] = {}
+"""已构建的模型实例。键是 (protocol, model_id, base_url, api_key, thinking_budget, max_tokens, context_window, extra_body)。
 
-改了 api_key、base_url、思考预算或 extra_body 之后键就变了，缓存自然失效；
+改了 api_key、base_url、思考预算、上下文窗口或 extra_body 之后键就变了，缓存自然失效；
 删掉的模型会留下一条没人再用的记录，条目数只随配置改动增长，不回收也不影响正确性。
 """
 
@@ -67,6 +72,17 @@ DEFAULT_MAX_TOKENS = 4096
 
 开启思考时用它当下限：Anthropic 协议要求 budget_tokens **小于** max_tokens，
 思考预算给大了就会把输出额度挤没，所以这里按预算的两倍兜底。
+"""
+
+DEFAULT_CONTEXT_WINDOW = 200_000
+"""没在 `[models.context]` 里配时的保守缺省窗口（token）。
+
+**为什么是这个数**：改动前的压缩阈值是写死的 170,000 token（框架在模型没有
+profile 时给的缺省）。现在压缩阈值按「窗口 × 0.85」算，200,000 × 0.85
+= 170,000 —— **缺省行为跟改动前完全一致**，配了真实窗口才解锁大窗口。
+
+配了真实窗口才有意义：MiniMax-M3 的官方窗口是 1,000,000 token，
+写死 170,000 等于在窗口的 17% 就把历史压成摘要了。
 """
 
 
@@ -224,6 +240,39 @@ def _thinking_config(config: dict[str, Any], spec: str) -> ThinkingConfig | None
     return _with_default_output(budget, max_tokens)
 
 
+def _context_window(config: dict[str, Any], spec: str) -> int:
+    """取某个模型的上下文窗口（token）。
+
+    配置写在 `[models.context]` 段，键是 "供应商名:模型名"，值是整数：
+
+        [models.context]
+        "minimax:MiniMax-M3" = 1000000
+
+    **为什么要有这一段**：上下文管理（压缩阈值、工具结果清除）都得知道
+    「这个模型最多能吃多少 token」。框架的机制是读模型 profile 里的
+    `max_input_tokens`——而第三方端点（MiniMax 等）不在框架的模型档案里，
+    profile 是空的，于是框架退回写死的 170,000 token 阈值。
+
+    窗口会被注入模型的 `profile`（见 `build_model_by_spec`），从此
+    **profile 是窗口的唯一真相源**：压缩阈值、工具结果清除、上下文用量
+    显示读的都是它。
+
+    缺省返回 `DEFAULT_CONTEXT_WINDOW`（200,000）——乘上 0.85 正好是改动前
+    那个 170,000 的阈值，缺省行为不变。
+    """
+    models = config.get("models")
+    if not isinstance(models, dict):
+        return DEFAULT_CONTEXT_WINDOW
+    windows = models.get("context")
+    if not isinstance(windows, dict):
+        return DEFAULT_CONTEXT_WINDOW
+    value = windows.get(spec)
+    # bool 是 int 的子类，得单独排掉：True 会被当成 1 token
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return DEFAULT_CONTEXT_WINDOW
+    return value
+
+
 def _with_default_output(budget: int, max_tokens: int | None) -> ThinkingConfig:
     """没配 `max_tokens` 时按默认规则补一个。
 
@@ -342,6 +391,18 @@ def build_model_by_spec(config: dict[str, Any], spec: str) -> BaseChatModel:
     thinking = _thinking_config(config, spec)
     _apply_thinking(kwargs, protocol=protocol, spec=spec, thinking=thinking)
 
+    # 上下文窗口：写进模型的 profile，成为窗口的唯一真相源。
+    #
+    # 框架读 `model.profile["max_input_tokens"]` 来算压缩阈值
+    # （`compute_summarization_defaults`）——第三方端点的 profile 本来是空的，
+    # 于是框架退回写死的 170,000 token 阈值。显式注入 profile 之后，
+    # 阈值按「窗口 × 比例」算，配了多大窗口就用多大。
+    #
+    # **只给 max_input_tokens**：profile 里还有 max_output_tokens 等字段，
+    # 那是输出侧的事，由上面的 thinking 配置管（见 `_apply_thinking`）。
+    window = _context_window(config, spec)
+    kwargs["profile"] = {"max_input_tokens": window}
+
     # 供应商私有的请求体扩展（extra_body）：原样透传给模型客户端。
     extra = _extra_body(provider)
     if extra:
@@ -356,6 +417,7 @@ def build_model_by_spec(config: dict[str, Any], spec: str) -> BaseChatModel:
         kwargs["api_key"],
         thinking.budget if thinking else 0,
         thinking.max_tokens if thinking else 0,
+        window,
         json.dumps(extra, sort_keys=True, ensure_ascii=False),
     )
     cached = _MODEL_CACHE.get(cache_key)

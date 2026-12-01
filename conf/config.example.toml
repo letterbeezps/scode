@@ -31,6 +31,23 @@ recent = "minimax:MiniMax-M3"
 [models.thinking]
 "minimax:MiniMax-M3" = 1024
 
+# 上下文窗口：按 "供应商名:模型名" 配（单位 token）。
+#
+# **这一段决定上下文管理什么时候动手**：
+#   工具结果清理 → 窗口的 60%
+#   整体摘要     → 窗口的 85%
+# （见 graph/context_budget.py）
+#
+# 不配就用保守缺省 200,000——乘 0.85 正好是 170,000。
+#
+# **要按模型的官方文档填**：MiniMax-M3 官方是 1,000,000 token
+# （官方保证至少 512K）。填大了 → 该压缩的时候不压缩，模型直接报
+# 上下文超限；填小了 → 提前压缩，白白丢掉本可以保留的历史。
+#
+# 换模型不用改这里：窗口按模型各配各的，界面上一切就跟着切。
+[models.context]
+"minimax:MiniMax-M3" = 1000000
+
 [models.providers.minimax]
 # 协议只支持 anthropic / openai
 protocol = "anthropic"

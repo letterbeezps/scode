@@ -59,32 +59,49 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any, NotRequired
+from typing import TYPE_CHECKING, Any, NotRequired
 
-from langchain.agents.middleware.types import (
-    ExtendedModelResponse,
-    ModelRequest,
-    ModelResponse,
-)
-from langchain.tools.tool_node import ToolCallRequest
+from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain_core.exceptions import ContextOverflowError
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AnyMessage, HumanMessage, ToolMessage, get_buffer_string
 from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.config import get_config
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.types import Command
 
+if TYPE_CHECKING:
+    # **只有「纯注解」用途的类型才能放这里**：本文件有
+    # `from __future__ import annotations`，注解在运行时不求值。
+    #
+    # **反过来，这三种必须留在运行时**——放进这里会直接 `NameError`：
+    #   ① `isinstance` 检查用到的类型（`ExtendedModelResponse`）；
+    #   ② 构造调用用到的类型（`ExtendedModelResponse(...)`、`Command(...)`）；
+    #   ③ **基类声明的泛型参数**（`Runnable[list[AnyMessage], str]`——
+    #      基类那行是运行时执行的表达式，不是注解）。
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from langchain.tools.tool_node import ToolCallRequest
+    from langchain_core.language_models import BaseChatModel
+
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.summarization import (
-    DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
+    _MEDIA_REFERENCE_SUMMARY_PROMPT,
     SUMMARIZATION_EVENT_KEY,
     SummarizationMiddleware,
     SummarizationState,
     SummarizationToolMiddleware,
-    compute_summarization_defaults,
 )
 
+from stupid_code.graph.context_budget import (
+    COMPACT_FRACTION,
+    KEEP_FRACTION,
+    ContextBudget,
+    current_budget,
+    estimate_tokens,
+)
+from stupid_code.graph.context_editing import (
+    aclear_large_tool_results,
+    clear_large_tool_results,
+)
 from stupid_code.graph.model_switch import resolve_selected_model
 from stupid_code.graph.thinking_history import strip_thinking
 
@@ -126,6 +143,73 @@ todo list to [...]")`）只在**第一次**压缩前存在于消息里；第一�
 
 TODO_SECTION_TITLE = "## 当前任务清单"
 """摘要里清单小节的标题。"""
+
+CURRENT_BUDGET: ContextVar[ContextBudget | None] = ContextVar(
+    "scode_current_budget",
+    default=None,
+)
+"""这一轮压缩时该用的上下文预算。
+
+**为什么用 contextvar 而不是实例属性**：压缩中间件是**建图时创建一次、
+所有会话共用**的实例，实例属性会串——A 会话切到了大窗口模型，B 会话也会
+跟着用那个窗口算阈值。
+
+**为什么压缩要单独记一份预算**：压缩中间件在 deepagents 的 **core 栈**里
+（靠 `.name` 原地替换框架自带那一份），而切模型的中间件在自定义块里——
+core 栈是**外层**，所以压缩这里读 `request.model` 拿到的还是**启动时**的
+模型，窗口自然也是旧的。
+
+于是这里改成：中间件入口处按「当前选中的模型」算好预算，塞进 contextvar，
+判定阈值和保留量都读它。这样切模型后压缩阈值跟着变（见
+`graph/context_budget.py` 的 `current_budget`）。
+"""
+
+
+SUMMARY_PROMPT = f"""你正在把一段开发对话压缩成结构化摘要，供接手这段对话的 agent 无缝继续。
+
+{_MEDIA_REFERENCE_SUMMARY_PROMPT}
+
+<messages>
+{{messages}}
+</messages>
+
+按下面的小节写摘要。没有内容的小节写「无」，不要省略小节。
+
+## 会话意图
+用户在做什么，最终想要什么结果。以用户自己的要求为准。
+
+## 已完成
+已经做完的事。每条带上关键的文件路径、函数名或结论。
+
+## 当前状态
+代码现在是什么样：改了哪些文件、跑过哪些命令、验证结果如何（通过 / 失败 / 报错原文）。
+
+## 下一步
+还没做的事，按优先级排。每条写清楚做什么、涉及哪些文件。
+
+## 关键引用
+后续可能需要回查的原文：文件路径、函数签名、命令、报错信息。逐字保留。
+
+规则：
+- 只写事实。不写评价、不写客套、不写鼓励的话。
+- 不确定的内容不要编。没提到的事写「无」。
+- 路径、命令、报错原样保留，不要翻译或改写。
+- 直接输出摘要正文，前面不要加任何前言，后面不要加结尾语。
+"""
+"""写摘要用的提示词。
+
+**为什么不用框架那份 `DEEPAGENTS_DEFAULT_SUMMARY_PROMPT`**：它是英文的
+通用模板，只让模型「总结这段对话」，没有明确要求写出**会话意图**和
+**下一步**。
+
+LangChain 的实测结论：摘要里加上显式的 intent / next-steps 字段，
+任务在压缩后继续推进的成功率明显提高；缺了这两项，常见的失败是模型
+压缩完就问「接下来要做什么」，或者把任务误判成已完成。
+
+框架那份模板里关于媒体引用的说明（`_MEDIA_REFERENCE_SUMMARY_PROMPT`）
+保留在开头——历史里可能有 `<image url=...>` 标签，摘要模型要知道那
+是什么、以及可以按路径去读。
+"""
 
 SUMMARY_MAX_TOKENS = 8192
 """写摘要时给模型的输出上限。
@@ -207,7 +291,9 @@ def _public_compaction(event: Any) -> dict[str, Any] | None:
     }
 
 
-def _attach_compaction_notice(result: Any) -> None:
+def _attach_compaction_notice(
+    result: ModelResponse | ExtendedModelResponse | Command[Any],
+) -> None:
     """把压缩事件抄一份到公开通道，让前端读得到。
 
     框架把压缩事件写进 `_summarization_event`（私有，前端读不到）。这里
@@ -220,20 +306,68 @@ def _attach_compaction_notice(result: Any) -> None:
     - `Command` 本身（`wrap_tool_call` 的返回值，工具触发的压缩）：事件直接
       在 `update` 里。
 
-    **就地改 `update` 字典**：`ExtendedModelResponse` 不是 frozen dataclass，
-    `Command.update` 也是普通 dict，改它不影响框架读事件。
+    **就地改 `update` 字典**：`Command.update` 是普通 dict，`update = command.update`
+    拿到的是**同一个对象**的引用——往里写就是往 `command.update` 里写，改完
+    框架读 `command.update` 时自然看得到。（写成 `dict(command.update)` 就是
+    拷贝，那一行就废了。）
     """
-    command = getattr(result, "command", None)
-    if command is None and hasattr(result, "update"):
+    if isinstance(result, ExtendedModelResponse):
+        command = result.command
+    elif isinstance(result, Command):
         command = result
+    else:
+        return
     if command is None:
         return
-    update = getattr(command, "update", None)
+    update = command.update
     if not isinstance(update, dict):
         return
     notice = _public_compaction(update.get(SUMMARIZATION_EVENT_KEY))
     if notice is not None:
         update[COMPACTION_STATE_KEY] = notice
+
+
+def _attach_cleared_messages(
+    result: ModelResponse | ExtendedModelResponse,
+    cleared_messages: list[AnyMessage],
+) -> ModelResponse | ExtendedModelResponse:
+    """把 T1 的预览消息写回图状态。
+
+    **为什么要写回**：state 里存的是**原文**——这些工具结果当年没超框架的
+    20,000 token 阈值，所以没落盘过。只换发给模型的那一份的话，state 里的
+    原文一直够大，每轮都会重新落盘一遍同样的内容（长会话里每轮几 MB 的
+    写 IO，而且文件被反复覆盖）。
+
+    写回之后，state 里那条也是预览，并且**带原 id**——`add_messages` reducer
+    遇到相同 id 会原地替换。下一轮它不再够大，不会被重复选中。
+
+    **压缩已经发生的话就不写**：历史被摘要接管了，再往里塞旧预览消息是冗余。
+
+    **没有 id 的不写**：reducer 会把它当成新消息追加，历史里就多了一条
+    重复的预览。这种情况下只发给模型用，不回写——宁可每轮多落盘一次，
+    也不能让历史里出现重复消息。
+    """
+    if not cleared_messages:
+        return result
+    writable = [message for message in cleared_messages if message.id]
+    if not writable:
+        return result
+
+    if isinstance(result, ExtendedModelResponse):
+        command = result.command
+        update = command.update if command is not None else None
+        if isinstance(update, dict) and SUMMARIZATION_EVENT_KEY in update:
+            return result  # 已经压缩过，别再往里塞旧预览
+        existing = dict(update or {})
+        existing["messages"] = [*existing.get("messages", []), *writable]
+        return ExtendedModelResponse(
+            model_response=result.model_response,
+            command=Command(update=existing),
+        )
+    return ExtendedModelResponse(
+        model_response=result,
+        command=Command(update={"messages": writable}),
+    )
 
 
 def _todos_of(state: Any) -> list[dict[str, Any]] | None:
@@ -463,18 +597,88 @@ class CompactionMiddleware(SummarizationMiddleware):
         """
         return _FRAMEWORK_SUMMARY_NAME
 
+    def _cleared_request(
+        self,
+        request: ModelRequest,
+        budget: ContextBudget,
+    ) -> tuple[ModelRequest, list[AnyMessage]]:
+        """T1：压缩判断**之前**，把旧的工具结果落盘后换成预览。
+
+        返回 `(改过的请求, 要写回 state 的预览消息)`。
+
+        **为什么必须在判断之前**：判断「要不要摘要」用的是当前上下文的规模，
+        而工具结果往往是其中最大的一块。先清再判，本该走 T1（零损失回收）
+        的情况就不会被误判成「该整体摘要了」。
+
+        **为什么在这里做，而不是单独挂一个中间件**：压缩中间件在 deepagents
+        的 core 栈里（外层），所有自定义中间件都在它**内侧**——独立挂载的
+        清理中间件必然跑在判断之后。位置不对，逻辑就白写。详见
+        `graph/context_editing.py` 的模块说明。
+
+        计数用**剥掉思考块**的规模，跟 `_should_summarize` 一个口径：
+        框架算 token 时会把系统提示词算进去，这里也一起算——不然两边的
+        规模口径不同，T1 和压缩会各判各的。
+        """
+        messages = request.messages
+        if not messages:
+            return request, []
+        counted = strip_thinking(messages)
+        system = getattr(request, "system_message", None)
+        if system is not None:
+            counted = [system, *counted]
+        # 用框架那个计数器（build 时传的是中文感知的 estimate_tokens），
+        # 保证 T1 的判断和压缩的判断是同一把尺子。
+        if self.token_counter(counted) <= budget.clear_trigger:
+            return request, []
+        cleared_messages, cleared = clear_large_tool_results(messages, budget, self._backend)
+        if not cleared:
+            return request, []
+        # 预览消息带原 id → 能被 add_messages reducer 原地替换 → state 里
+        # 那条从此也是预览，下一轮不会被重复落盘。
+        state_messages = [
+            cleared_messages[i] for i, m in enumerate(messages) if m is not cleared_messages[i]
+        ]
+        return request.override(messages=cleared_messages), state_messages
+
+    async def _acleared_request(
+        self,
+        request: ModelRequest,
+        budget: ContextBudget,
+    ) -> tuple[ModelRequest, list[AnyMessage]]:
+        """异步版的 `_cleared_request`——落盘走 `backend.awrite`（不阻塞事件循环）。"""
+        messages = request.messages
+        if not messages:
+            return request, []
+        counted = strip_thinking(messages)
+        system = getattr(request, "system_message", None)
+        if system is not None:
+            counted = [system, *counted]
+        if self.token_counter(counted) <= budget.clear_trigger:
+            return request, []
+        cleared_messages, cleared = await aclear_large_tool_results(messages, budget, self._backend)
+        if not cleared:
+            return request, []
+        state_messages = [
+            cleared_messages[i] for i, m in enumerate(messages) if m is not cleared_messages[i]
+        ]
+        return request.override(messages=cleared_messages), state_messages
+
     def wrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse | ExtendedModelResponse:
-        """同步路径：压缩期间把当前清单放进 contextvar。"""
+        """同步路径：清理旧工具结果，压缩期间把当前清单和预算放进 contextvar。"""
         token = CURRENT_TODOS.set(_todos_of(request.state))
+        budget = current_budget(self.model)
+        budget_token = CURRENT_BUDGET.set(budget)
         try:
+            request, cleared_messages = self._cleared_request(request, budget)
             response = super().wrap_model_call(request, handler)
             _attach_compaction_notice(response)
-            return response
+            return _attach_cleared_messages(response, cleared_messages)
         finally:
+            CURRENT_BUDGET.reset(budget_token)
             CURRENT_TODOS.reset(token)
 
     async def awrap_model_call(
@@ -482,13 +686,17 @@ class CompactionMiddleware(SummarizationMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        """异步路径：压缩期间把当前清单放进 contextvar。"""
+        """异步路径：清理旧工具结果，压缩期间把当前清单和预算放进 contextvar。"""
         token = CURRENT_TODOS.set(_todos_of(request.state))
+        budget = current_budget(self.model)
+        budget_token = CURRENT_BUDGET.set(budget)
         try:
+            request, cleared_messages = await self._acleared_request(request, budget)
             response = await super().awrap_model_call(request, handler)
             _attach_compaction_notice(response)
-            return response
+            return _attach_cleared_messages(response, cleared_messages)
         finally:
+            CURRENT_BUDGET.reset(budget_token)
             CURRENT_TODOS.reset(token)
 
     def _build_new_messages_with_path(self, summary: str, file_path: str | None) -> list[AnyMessage]:
@@ -537,12 +745,35 @@ class CompactionMiddleware(SummarizationMiddleware):
         **阈值按「真正发给模型的规模」算**：历史里的思考块在发请求前会被剥掉
         （见 `graph/thinking_history.py`），拿含思考的数去判会提前一半触发——
         实测一条会话里思考占 63.8% 的字符，阈值等于凭空少了一半。
+
+        **阈值跟着当前选中的模型走**：框架算 fraction 阈值时读
+        `_get_profile_limits()`（见下面的覆写），那里给的是**这一轮实际
+        会用的模型**的窗口。切模型后窗口变了，阈值跟着变。
         """
         if is_compaction_request(messages):
             return True
         stripped = strip_thinking(messages)
         effective = self.token_counter(stripped) if stripped is not messages else total_tokens
         return super()._should_summarize(messages, effective)
+
+    def _get_profile_limits(self) -> int | None:
+        """这一轮的上下文窗口（token）。
+
+        **这是框架读窗口的唯一入口**（`langchain/agents/middleware/summarization.py`
+        的 `_get_profile_limits`）：压缩阈值（`("fraction", 0.85)`）和压缩后
+        保留多少（`("fraction", 0.10)`）都从这里取分母。
+
+        覆写它 → 两个阈值都跟着「当前选中的模型」走。框架原本读的是
+        `self.model.profile`，那是**建图时**的模型——切模型后不跟着变，
+        切到小窗口模型就会迟迟不压缩。
+
+        取不到预算时退回框架的读法（建图时模型的 profile）——窗口在
+        `config/model.py` 里注入，值总是有的。
+        """
+        budget = CURRENT_BUDGET.get()
+        if budget is not None:
+            return budget.window
+        return super()._get_profile_limits()
 
 
 class _TodoAwareCompactionToolMiddleware(SummarizationToolMiddleware):
@@ -571,7 +802,8 @@ class _TodoAwareCompactionToolMiddleware(SummarizationToolMiddleware):
         token = CURRENT_TODOS.set(_todos_of(request.state))
         try:
             result = handler(request)
-            _attach_compaction_notice(result)
+            if isinstance(result, Command):
+                _attach_compaction_notice(result)
             return result
         finally:
             CURRENT_TODOS.reset(token)
@@ -585,7 +817,8 @@ class _TodoAwareCompactionToolMiddleware(SummarizationToolMiddleware):
         token = CURRENT_TODOS.set(_todos_of(request.state))
         try:
             result = await handler(request)
-            _attach_compaction_notice(result)
+            if isinstance(result, Command):
+                _attach_compaction_notice(result)
             return result
         finally:
             CURRENT_TODOS.reset(token)
@@ -597,20 +830,39 @@ def build_compaction_middleware(
 ) -> CompactionMiddleware:
     """构造 CompactionMiddleware。
 
-    触发阈值 / 保留条数跟框架自带的保持一致（`compute_summarization_defaults`
-    按模型的上下文窗口算），否则换掉自带那份就等于改了压缩策略。
+    **阈值用「窗口的比例」，不用绝对 token 数**：`trigger` 是窗口的 85%，
+    `keep` 是 10%。框架支持这两种形态（`("fraction", 0.85)`），它算比例时
+    读 `_get_profile_limits()`——我们覆写了那个方法，所以分母是**这一轮
+    实际会用的模型**的窗口，不是建图时那个。
+
+    **不用框架的 `compute_summarization_defaults`**：它在模型没有 profile 时
+    会退回写死的 170,000 token（第三方端点的 profile 本来是空的）。现在
+    窗口由 `config/model.py` 注入 profile，比例由这里定，两边都不写死。
+
+    **token 计数用自己的**（`estimate_tokens`）：框架那个按 4 字符/token 算，
+    对中文严重偏低——估小了阈值就触发得晚。
     """
-    defaults = compute_summarization_defaults(model)
     return CompactionMiddleware(
         model=model,
         backend=backend,
-        trigger=defaults["trigger"],
-        keep=defaults["keep"],
-        truncate_args_settings=defaults["truncate_args_settings"],
+        trigger=("fraction", COMPACT_FRACTION),
+        keep=("fraction", KEEP_FRACTION),
         # 与 create_summarization_middleware 一致：默认不额外裁剪待总结的消息
         trim_tokens_to_summarize=None,
+        # 裁剪旧消息里的**工具调用参数**：write_file 的整份文件内容、
+        # execute 的完整命令都留在 assistant 消息的 tool_calls.args 里，
+        # 那部分往往很大。裁掉的是参数原文（模型看到「已截断」），不是
+        # 「调用发生过」这件事。
+        #
+        # 比例跟压缩阈值一致，同样按「这一轮的窗口」算（见 `_get_profile_limits`）。
+        truncate_args_settings={
+            "trigger": ("fraction", COMPACT_FRACTION),
+            "keep": ("fraction", KEEP_FRACTION),
+        },
+        # 中文感知 token 估算（框架那个按 4 字符/token，对中文偏低）
+        token_counter=estimate_tokens,
         # 接管摘要调用：写摘要时用用户当前选中的模型，而不是建图时那个
-        summarizer=_RuntimeSummaryRunnable(model, DEEPAGENTS_DEFAULT_SUMMARY_PROMPT),
+        summarizer=_RuntimeSummaryRunnable(model, SUMMARY_PROMPT),
     )
 
 

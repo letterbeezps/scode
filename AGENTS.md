@@ -56,7 +56,7 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
 
 ## 硬约束
 
-动手前至少扫一遍这 32 条。每条末尾的 **→** 指向后端文档的对应小节（个别指向 README），细则在那里。
+动手前至少扫一遍这 33 条。每条末尾的 **→** 指向后端文档的对应小节（个别指向 README），细则在那里。
 
 1. **clone 后先装参考资料**：`.agents/` 和 `.claude/` 是 gitignore 的，跑
    `npx skills add langchain-ai/langchain-skills --skill '*' --yes`，否则编码 Agent 看不到它们。
@@ -267,6 +267,36 @@ Python 侧**没有** ruff / black / mypy，**整个仓库没有测试、没有 C
     ② **一次运行里模型的每个回合都留一个思考块，只有「模型正在想的这一段」
     （= 消息里最后一个片段）保持展开**——全展开时实测 DOM 里同时躺着 135,608
     字符的思考文本，长任务 183ms/s，收起后 26ms/s（前端设计文档 §7.1.1）。*→ §3.18*
+
+32. **上下文管理要有预算，回收分三档**（`graph/context_budget.py` + `graph/context_editing.py`
+    + `graph/compaction.py`）。① **窗口写在模型的 profile 里**（`config/model.py` 注入
+    `profile["max_input_tokens"]`，值从 `conf/config.toml` 的 `[models.context]` 读）——
+    **profile 是唯一真相源**，框架的压缩阈值也是读它（profile 空时框架给写死的
+    170,000，跟模型实际窗口无关；MiniMax-M3 官方 1M，等于在 17% 就压历史）。
+    缺省 200K × 0.85 = 170K，**缺省行为跟改动前一致**。② **阈值按「当前选中的模型」算**：
+    压缩中间件在 deepagents 的 **core 栈**里（外层），读 `request.model` 拿到的是启动时
+    的模型——覆写 `_get_profile_limits()`（框架读窗口的**唯一入口**）让它读
+    `CURRENT_BUDGET` contextvar（每轮 set，**别用实例属性**，会串）。③ **回收三档**：
+    T1 = 窗口 60%（清旧工具结果，**零损失**，文件在磁盘能读回来）→ T3 = 窗口 85%
+    （整体摘要，有损）；**T1 必须在「要不要摘要」的判断之前跑**——而压缩判断在
+    core 栈里、所有自定义中间件都在它**内侧**，所以 **T1 只能是纯函数、由压缩中间件在
+    `super().wrap_model_call()` 之前调用**，做成独立中间件会跑在判断之后（本该无损回收的
+    情况被误判成该摘要）。④ **T1 是「落盘 + 预览」，不是「换成占位符」**——走框架的
+    eviction 机制（`deepagents/middleware/_message_eviction.py` 的
+    `_offload_tool_message_content`），完整内容写到
+    `<工作空间>/.scode/large_tool_results/<tool_call_id>`，消息换成「路径 + 头尾预览」，
+    模型 `read_file` 那个路径就能读回全文。**预览消息带原 id** → 写回 state 时
+    `add_messages` reducer 原地替换 → 下一轮不再够大，**不会每轮重复落盘**。
+    ⑤ **T1 只清「读」类工具**（read_file/ls/glob/grep/execute）：
+    `write_file`/`edit_file`/`delete` 重跑有副作用、`task` 是子 agent 唯一结论、
+    MCP 工具副作用不可知——都不清；**assistant 的 `tool_calls` 和 ToolMessage 的
+    `tool_call_id` 一律不动**（配对缺一个 API 直接 400）。⑥ **token 估算用自己的**
+    （`estimate_tokens`：中文 1 字 1 token、ASCII 4 字符 1 token）——框架那个一律
+    4 字符/token，对中文严重偏低，**估小了阈值就触发得晚**；T1 和压缩判断必须用
+    **同一把尺子**。⑦ **摘要 prompt 自己写**（`compaction.py` 的 `SUMMARY_PROMPT`）：
+    框架那份英文模板只让模型「总结对话」，缺了 **会话意图 / 下一步** 两个字段——
+    缺了它们，压缩后 agent 常问「接下来要做什么」或误判任务已完成。
+    *→ §3.27*
 
 ---
 

@@ -56,6 +56,7 @@
 | 29 | 回合被截断要续跑 | §3.18 |
 | 30 | 历史里的思考块发模型前剥掉 | §3.18 |
 | 31 | 流式增量要合并 | §3.18 |
+| 32 | 上下文预算与阶梯回收 | §3.27 |
 | Security | 安全姿态总表 | §5 |
 | Security | 每条姿态的理由 | §5.1 |
 | Security | 已知缺口（都是「已知的边界」） | §6 |
@@ -1141,7 +1142,7 @@ protocol**，不用重启后端。
 | 边界 | 说明 |
 |---|---|
 | harness profile 不跟着换 | deepagents 按**启动时**的模型决定系统提示词附加内容、工具描述改写、排除哪些工具 |
-| 摘要阈值不跟着换 | 压缩历史的触发阈值按启动时模型的上下文窗口算；切到窗口更小的模型可能触发偏晚 |
+| 摘要阈值不跟着换 | ~~压缩历史的触发阈值按启动时模型的上下文窗口算~~ | **已修**：覆写 `_get_profile_limits()`，阈值按「当前选中模型」的窗口算（见 §3.27） |
 | ~~摘要用的还是旧模型~~ | 摘要改用当前选中的模型，见 §3.11 |
 | 子 agent 不跟着换 | 子 agent 用哪个模型是**配置**出来的（`conf/subagents.toml`），切换只影响主对话；fork 继承的切换中间件已用 `enabled=False` 的同名实例顶掉 |
 | 选了不存在的模型 | 静默退回默认模型（后端有 warning 日志，界面上看不出来） |
@@ -1386,9 +1387,11 @@ deepagents 按中间件的 `.name` 合并：**名字撞上已有槽位就原地�
   摘要里带着那个路径，agent 可以 `read_file` 读回来。压缩不是丢历史
 - **`_summarization_event` 能在 `/threads/{id}/state` 里看到**：`cutoff_index` 和
   `summary_message` 都在——这是判断「压缩到底有没有发生」最直接的证据
-- **本项目模型的摘要默认值**：MiniMax-M3（走 ChatAnthropic）**没有 profile**，
+- **改动前本项目模型的摘要默认值**：MiniMax-M3（走 ChatAnthropic）**没有 profile**，
   所以 `compute_summarization_defaults` 给的是固定值：
-  `trigger=("tokens", 170000)`、`keep=("messages", 6)`
+  `trigger=("tokens", 170000)`、`keep=("messages", 6)`。
+  **现在窗口由 `config/model.py` 注入 profile**，阈值改成按窗口的比例算
+  （`("fraction", 0.85)` / `("fraction", 0.10)`）——详见 §3.27
 - **主 agent 的最终中间件顺序**（实测打印）：
   `Filesystem → SubAgent → _ParentNotifier → Summarization(我们的) → PatchToolCalls
   → ChatModelSwitch → SummarizationTool → Memory → AnthropicPromptCaching
@@ -1396,8 +1399,9 @@ deepagents 按中间件的 `.name` 合并：**名字撞上已有槽位就原地�
   框架把自定义中间件**按名字合并进基础栈**：撞名原地替换、不撞就追加到 core 之后。
   所以压缩中间件（替换自带那份）留在 core 段，**位于切换中间件外层**——
   它内部读 `request.model` 看到的仍是启动时的模型。摘要本身不受影响
-  （`_RuntimeSummaryRunnable` 自己按 `configurable` 解析模型），
-  受影响的只有「按 profile 算的超预算兜底」这条判断。
+  （`_RuntimeSummaryRunnable` 自己按 `configurable` 解析模型）；
+  **压缩阈值和保留量也不受影响了**——覆写 `_get_profile_limits()` 让它们读
+  「当前选中模型」的窗口（见 §3.27）
 - **`/compaction` 只在「最后一条用户消息」是命令时才触发**：命令消息会留在对话里
   （模型要看到它），判断成「出现过就行」会导致下一轮又压一次
 - **压缩后模型看到的历史 = `[摘要消息] + 原始消息[cutoff:]`**（deepagents
@@ -3253,6 +3257,208 @@ while True:
 - [ ] 前端面板上点「批准 / 拒绝」的按钮走一遍（上面是用 API 直接恢复的，
       没验证前端按钮的交互）
 
+### 3.27 上下文预算与阶梯回收
+
+**是什么**：给「上下文窗口是多大、什么时候动手回收、回收哪一档」一套统一
+的账本。回收分三档，从零损失到高损失：
+
+| 档 | 触发点 | 动作 | 损失 | 可恢复 |
+|---|---|---|---|---|
+| T1 | 窗口 × 60% | 把旧的工具结果**落盘**后换成预览 | 零 | `read_file` 落盘路径读回 |
+| T2 | 窗口 × 75% | 微压缩（被取代的旧回合） | 低 | 摘要里保留要点 |
+| T3 | 窗口 × 85% | 整体摘要（`/compaction`） | 高 | 原文落 `conversation_history/` |
+
+当前实现了 T1 和 T3，T2 留到数据证明需要时再做。
+
+**涉及的文件**
+
+| 文件 | 作用 |
+|---|---|
+| `config/model.py` | `[models.context]` 段读窗口 → 注入模型的 `profile["max_input_tokens"]` |
+| `graph/context_budget.py` | 预算模型（窗口 + 三档阈值）+ 中文感知的 token 估算器 |
+| `graph/context_editing.py` | T1：清理旧的工具结果（纯函数） |
+| `graph/compaction.py` | 动态预算 + T1 的调用点 + 新的摘要提示词 |
+
+**窗口是唯一真相源，写在模型 profile 里**
+
+`config/model.py` 的 `build_model_by_spec()` 给每个模型注入：
+
+```python
+kwargs["profile"] = {"max_input_tokens": window}
+```
+
+框架的 `compute_summarization_defaults()` 在 profile 非空时给「窗口 × 0.85」
+的比例阈值，为空时给**写死的 170,000 token**。第三方端点（MiniMax 等）本来
+就没有 profile——所以改动前压缩阈值恒为 170,000，跟模型实际窗口无关。
+
+**为什么写死 170,000 是个大浪费**：MiniMax-M3 官方窗口是 1,000,000 token
+（官方保证至少 512K）。写死 170,000 等于**在窗口的 17% 就把历史压成摘要**。
+
+配了 `[models.context]` 之后：
+
+```toml
+[models.context]
+"minimax:MiniMax-M3" = 1000000
+```
+
+阈值变成 850,000。**没配时用缺省 200,000**——乘 0.85 正好是 170,000，
+**缺省行为跟改动前完全一致**，配了真实窗口才解锁大窗口。
+
+**阈值跟着「当前选中的模型」走**
+
+压缩中间件在 deepagents 的 **core 栈**里（靠 `.name` 原地替换框架自带那一份，
+位置在第 3 位），切模型的中间件在自定义块里——core 栈是**外层**，所以压缩
+这里读 `request.model` 拿到的还是**建图时**的模型。
+
+解法是覆写 `_get_profile_limits()`：它是框架读窗口的**唯一入口**（压缩阈值
+和压缩后保留量都从这里取分母），覆写它 → 两个阈值都跟着当前模型走。
+
+```python
+def _get_profile_limits(self) -> int | None:
+    budget = CURRENT_BUDGET.get()      # contextvar，每轮 set
+    if budget is not None:
+        return budget.window
+    return super()._get_profile_limits()
+```
+
+`CURRENT_BUDGET` 用 contextvar 而不是实例属性：压缩中间件建图时创建一次、
+所有会话共用，实例属性会串（跟 `CURRENT_TODOS` 同一个道理）。
+
+**T1 为什么是纯函数而不是中间件**
+
+T1 必须在「要不要摘要」的判断**之前**跑——否则本该无损回收的情况会被误判
+成「该整体摘要了」，白白丢掉细节。
+
+而这个位置拿不到：压缩中间件在 core 栈（外层），所有**自定义**中间件都排在
+它**内侧**（`_apply_custom_middleware` 把自定义块插在最后一个 core 成员之后）。
+一个独立挂载的清理中间件，必然跑在压缩判断**之后**。
+
+所以 T1 的逻辑放在 `graph/context_editing.py`（纯函数），由压缩中间件在
+`wrap_model_call` 里、`super()` **之前**调用：
+
+```python
+def wrap_model_call(self, request, handler):
+    ...
+    request = self._cleared_request(request, budget)   # ← T1 在这里
+    response = super().wrap_model_call(request, handler)  # ← 框架在这里判断摘要
+```
+
+deepagents 的压缩流程正好是「算 token → 裁工具参数 → 判断要不要摘要」，
+T1 插在判断之前，压缩看到的规模就是清理后的规模。
+
+**T1 是「落盘 + 预览」，不是「换成占位符」**
+
+清掉的内容必须还能拿回来，所以走的是 deepagents 已有的 eviction 机制，
+不是自己写一句占位符：
+
+1. 完整内容写到 `<工作空间>/.scode/large_tool_results/<tool_call_id>`
+2. 发给模型的消息换成「路径 + 头尾预览」
+3. 模型 `read_file` 那个路径就能读回全文
+
+落盘和预览的格式**直接复用框架的实现**
+（`deepagents/middleware/_message_eviction.py` 的
+`_offload_tool_message_content` / `_aoffload_tool_message_content`），
+不自己重写——重写就得自己维护预览的截断规则、路径命名、写入失败时的回退，
+每一处都可能跟框架对不上。
+
+框架自己也有这套机制，但它只在**单条结果超 20,000 token** 时触发
+（`FilesystemMiddleware` 的 `tool_token_limit_before_evict`）。T1 管的是另一档：
+**每条都不大，但累积起来占了大头**。
+
+**写回 state：避免每轮重复落盘**
+
+框架对**新产生**的工具结果是在「结果进 state 之前」落盘的，所以 state 里存的
+本来就是预览，不会重复落盘。
+
+但 T1 面对的是**历史里已经攒下的**结果——它们当年没超 20,000 token，所以 state
+里存的是原文。如果只换发给模型的那份、state 不动，每轮都会重新落盘一遍同样的
+内容（长会话里每轮几 MB 的写 IO，而且文件被反复覆盖）。
+
+所以预览消息**连同原 id 一起写回 state**：`add_messages` reducer 遇到相同 id 会
+原地替换，state 里那条从此也是预览——下一轮它不再够大，不会被重复选中。跟框架
+的处理方式一致。
+
+写回走 `ExtendedModelResponse`（`command.update["messages"]`）；**已经发生压缩
+时不写回**（历史被摘要接管了，再塞旧预览是冗余），**没有 id 的不写回**（reducer
+会当成新消息追加，历史里会多一条重复）。
+
+**T1 清哪些、不清哪些**
+
+只清「读」类工具的返回值：`read_file` / `ls` / `glob` / `grep` / `execute`。
+
+- `write_file` / `edit_file` / `delete` **不清**：结果虽然短（清不出什么），
+  但重跑有副作用——模型看到「结果被清了」再跑一遍 `delete`，就把事做重了
+- `task` **不清**：子 agent 的结论是主 agent 唯一拿得到的那份，重来不了
+- MCP 工具（`mcp__*`）**不清**：行为由服务器定义，副作用不可知
+
+execute 在列表里，是因为清掉的是**观察结果**（stdout），不是**已经发生的
+副作用**。而且 assistant 消息里的 `tool_calls`（含完整命令）不动——模型仍然
+知道自己跑过什么，重跑是有意识的决定。
+
+另外两个约束：**保护最近 3 条工具结果**（刚跑出来的模型马上就要用），和
+**单条小于 2000 token 不清**（清一条几百 token 的省不下什么，却让模型平白
+丢信息）。
+
+**T1 不动什么**
+
+- assistant 消息的 `tool_calls` 原样保留
+- ToolMessage 的 `tool_call_id` 原样保留
+
+前两条是硬要求：工具调用与结果的配对缺一个，API 直接 400。
+
+**token 估算用自己写的**
+
+框架的 `count_tokens_approximately` 一律按 4 字符/token 算，对中文严重
+偏低（中文 1 字 ≈ 1 token）。本项目一半以上内容是中文，**估小了阈值就
+触发得晚**。
+
+`graph/context_budget.py` 的 `estimate_tokens()`：CJK 字符按 1 字 1 token，
+ASCII 按 4 字符 1 token。这个计数器同时喂给 T1 和压缩的阈值判断——**两边
+必须是同一把尺子**，否则一个说「该清了」另一个说「还不用」。
+
+**新的摘要提示词**
+
+不用框架那份英文的 `DEEPAGENTS_DEFAULT_SUMMARY_PROMPT`——它只让模型
+「总结这段对话」，没要求写出**会话意图**和**下一步**。
+
+LangChain 的实测结论：摘要里加上显式的 intent / next-steps 字段，任务在
+压缩后继续推进的成功率明显提高；缺了这两项，常见的失败是模型压缩完就问
+「接下来要做什么」，或者把任务误判成已完成。
+
+现在的 `SUMMARY_PROMPT` 要求写五个小节：**会话意图 / 已完成 / 当前状态 /
+下一步 / 关键引用**。框架那份模板里关于媒体引用的说明保留在开头（历史里
+可能有 `<image url=...>` 标签，摘要模型要知道那是什么）。
+
+**已验证的事实**
+
+- **窗口注入生效**：`load_model().profile` = `{'max_input_tokens': 1000000}`
+  （配了 `[models.context]` 之后）；没配时是 200000
+- **缺省行为不变**：200,000 × 0.85 = 170,000，跟改动前的固定阈值一致
+- **动态阈值生效**：`CURRENT_BUDGET` 设为 1M 后，`_get_profile_limits()`
+  返回 1000000；预算外退回框架原样
+- **T1 在 T3 之前接管**（离线实测）：原始规模 21,052 token 超了 T3 阈值
+  17,000，T1 先清掉 2 条 → 12,770，**低于 T3 阈值，没有触发摘要**；
+  checkpoint 里的原始消息一条没动
+- **T1 的选择符合预期**：清的全是够大的可清工具结果，最近 3 条工具结果
+  和 `write_file` 都保留着；`tool_call_id` 与 `tool_calls` 完整
+- **T1 落盘后内容一字不丢**（离线实测，临时工作空间）：清掉的 2 条写到了
+  `<工作空间>/.scode/large_tool_results/<tool_call_id>`，
+  `backend.read()` 读回来的 `file_data["content"]` 与原文**完全一致**
+  （4800 字符逐字相同）
+- **不重复落盘**（离线实测）：第一轮清 2 条并落盘，把预览版再喂一次，
+  第二轮清 **0** 条——预览不再够大，不会反复写文件
+- **写回 state**：`_attach_cleared_messages` 产出 `ExtendedModelResponse`，
+  `command.update["messages"]` 带着 2 条预览消息、**id 与原消息一致**
+  （`add_messages` reducer 能原地替换）
+- **新摘要提示词的产出**（真实模型 MiniMax-M3）：五个小节齐全，函数签名、
+  命令、报错原文都逐字保留（`AssertionError: expected 85.0 got 100.0`）
+
+**待实测**
+
+- [ ] 端到端：真实后端跑一轮长任务，看 T1 的日志和上下文规模变化
+- [ ] 压缩后 agent 能不能用 `read_file` 把被清掉的工具结果读回来（可恢复性的命门；
+      落盘和读回已在离线层面验证，缺的是真实运行里模型会不会主动去读）
+
 ## 4. 关键机制速查
 
 ### 4.1 图的构建（`graph/agent.py`）
@@ -3469,8 +3675,8 @@ deepagents 不提供内置提示词（见上），`config/prompts.py` 写什么�
 | general-purpose 子 agent 的档位来自 `runtime.context` | 它是框架自动加的，我们没机会给它挂 `PermissionLevelMiddleware`（它的中间件继承靠 `.name` 匹配，我们那个名字不在它的默认栈里）。所以它 state 里没有档位记录，谓词退回读 `runtime.context.permissions`（子图继承父图 context） | 真实使用中没问题：前端恢复时原样带回发起那轮的档位（审批挂起期间选择器禁用）。客户端**不**原样带回就会翻转 |
 | 记忆文件只增不减 | `edit_file` 追加，老的、错的条目一直躺在文件里（8000 字上限只管**注入**，不管磁盘上的文件） | 靠前端记忆面板手动清理 |
 | 切模型不换 harness profile | 系统提示词附加内容、工具描述改写、排除的工具都按启动时的模型定死 | 建图时决定的，跑起来改不了 |
-| 切模型不换摘要阈值 | 压缩历史的触发阈值按启动时模型的上下文窗口算 | 切到窗口更小的模型可能触发偏晚 |
-| 切模型不换「超预算」兜底的预算 | 压缩中间件在最终栈里位于切换中间件**外层**，它内部读 `request.model.profile` 时看到的还是启动时的模型 | 本项目模型无 profile，这条兜底恒不触发；真超限时靠 `ContextOverflowError` 的兜底路径兜住 |
+| 切模型不换摘要阈值 | ~~压缩历史的触发阈值按启动时模型的上下文窗口算~~ | **已修**：阈值按「当前选中模型」的窗口算（覆写 `_get_profile_limits`，见 §3.27） |
+| 切模型不换「超预算」兜底的预算 | 压缩中间件在最终栈里位于切换中间件**外层**，它内部读 `request.model.profile` 时看到的还是启动时的模型 | **已修**：同上，`CURRENT_BUDGET` contextvar 每轮 set 当前模型算出的预算；本项目模型无 profile，这条兜底本来恒不触发 |
 | 选了不存在的模型会静默退回 | 界面上看不出切换没生效，只有后端日志有 warning | 有意为之：不让整个对话挂掉 |
 | MCP 工具在 `normal` / `auto` 档不经过人工确认 | `manual` 档已经拦非只读工具；`normal` / `auto` 下 MCP 工具直接执行 | `normal` 是「已知危险模式」过滤器，MCP 行为由服务器定义；要确定性就切 `manual` |
 | `readOnlyHint` 是服务器自报的 | 服务器可以谎报只读，从而跳过 `manual` 档的确认 | 只用它决定「要不要打扰用户」，不当安全边界；不信任服务器就别配它 |
